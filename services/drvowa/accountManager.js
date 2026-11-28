@@ -189,7 +189,7 @@ function createWhatsAppAccountManager({
         // An explicit retry of a stale CONNECTING or QR_REQUIRED-without-QR
         // state must also attempt a new socket. Never cycle a valid QR token.
         // DISCONNECTED must restart instead of acknowledging stale HTTP 200.
-        const started = await existing.provider.start();
+        const started = await existing.provider.start({ retry: options.rePair === true });
         if (started.state === CONNECTION_STATES.LOGGED_OUT) {
           if (options.rePair) return beginFreshPair(key, engine, existing.provider);
           markLoggedOutStopped(key);
