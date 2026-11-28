@@ -16,6 +16,7 @@ function setup(createProvider, resetLoggedOutAuth = vi.fn()) {
   return {
     manager: createWhatsAppAccountManager({
       createProvider,
+      createV7Provider: createProvider,
       createQueue: () => ({ enqueue: vi.fn() }),
       enabled: () => true,
       authBaseDir: '/tmp/managed-accounts',
@@ -40,6 +41,19 @@ describe('managed account reconnection', () => {
     await manager.start('salon-1');
     await manager.start('salon-1', { rePair: true });
     expect(provider.start).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes explicit retry to the failed V7 provider without clearing credentials', async () => {
+    const provider = {
+      getStatus: () => ({ state: 'ERROR', ready: false, qrAvailable: false }),
+      start: vi.fn(async () => ({ state: 'ERROR', ready: false })),
+      stop: vi.fn(),
+    };
+    const { manager, resetLoggedOutAuth } = setup(() => provider);
+    await manager.start('salon-v7', { runtimeEngine: 'BAILEYS_V7' });
+    await manager.start('salon-v7', { runtimeEngine: 'BAILEYS_V7', rePair: true });
+    expect(provider.start).toHaveBeenLastCalledWith({retry:true});
+    expect(resetLoggedOutAuth).not.toHaveBeenCalled();
   });
 
   it('requires an explicit re-pair before clearing verified logged-out auth', async () => {

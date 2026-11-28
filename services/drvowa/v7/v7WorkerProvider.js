@@ -268,15 +268,26 @@ function createV7WorkerProvider({
     });
   }
 
-  async function start() {
+  async function start({ retry = false } = {}) {
+    // Explicit user retry may restart a failed worker, but never clear its
+    // credentials or cycle a healthy socket / live QR. Wait for actual exit.
+    if (retry && child && [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state)) {
+      await stop();
+      if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });
+    }
     if (child && child.connected) {
       const reply = await sendIpc({ type: 'getStatus' });
       lastStatus = { ...lastStatus, ...reply.status, authDir };
       outboundObservationWorker.start();
       return getStatus();
     }
-    lastStatus = { ...lastStatus, state: CONNECTION_STATES.STARTING, ready: false };
-    spawnWorker();
+    if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });
+    lastStatus = { ...lastStatus, state: CONNECTION_STATES.STARTING, ready: false, qrAvailable: false, lastErrorCode: null };
+    try { spawnWorker(); } catch (err) {
+      if (!child && lock) { lock.release(); lock = null; }
+      lastStatus = { ...lastStatus, state: CONNECTION_STATES.ERROR, ready: false, lastErrorCode: err.code || 'START_FAILED' };
+      throw err;
+    }
     // Wait briefly for first status
     await new Promise((r) => setTimeout(r, 500));
     try {
@@ -321,7 +332,7 @@ function createV7WorkerProvider({
       }
       const t = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          child?.kill('SIGKILL');
         } catch {
           /* ignore */
         }
