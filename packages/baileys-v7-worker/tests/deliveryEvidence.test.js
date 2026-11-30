@@ -50,3 +50,5 @@ test('reconnect resets evidence; bounded and expired entries do not prove delive
   assert.equal(e.recordUpdate(out, 3), false);
   assert.equal(e.snapshot().lastOutboundDeliveryAckAt, null);
 });
+
+test('per-message evidence is bounded, exact, and expires',()=>{let now=0;const e=createDeliveryEvidence({now:()=>now,ttlMs:100,maxEntries:2});e.setConnected(true);e.recordSent(out,out.remoteJid);assert.deepEqual(e.lookup(['m1','missing']),[{id:'m1',status:'UNCONFIRMED'},{id:'missing',status:'UNKNOWN'}]);e.recordUpdate(out,3);assert.equal(e.lookup(['m1'])[0].status,'DELIVERED');now=100;assert.equal(e.lookup(['m1'])[0].status,'UNKNOWN');});

@@ -228,7 +228,10 @@ async function maybeObserveOutbound(msg) {
 }
 
 function normalizePhoneDigits(phone) {
-  let digits = String(phone || '').replace(/\D/g, '');
+  // Never reinterpret a WhatsApp LID or arbitrary address as phone digits.
+  const raw = String(phone || '').trim();
+  if (!/^\+?[0-9][0-9 ()-]*$/.test(raw)) return null;
+  let digits = raw.replace(/\D/g, '');
   if (digits.length === 11 && digits.startsWith('01')) {
     digits = `2${digits}`;
   }
@@ -754,13 +757,22 @@ async function handleSend({ phone, message, idempotencyKey }) {
       httpStatus: 409,
     };
   }
-  const digits = normalizePhoneDigits(phone);
-  if (!digits || digits.length < 8) {
+  const raw = String(phone || '').trim();
+  let digits = normalizePhoneDigits(raw);
+  if (/^[0-9]+@lid$/.test(raw)) {
+    try {
+      const mapped = await sock?.signalRepository?.lidMapping?.getPNForLID?.(raw);
+      const match = /^([1-9][0-9]{7,14})(?::[0-9]+)?@s\.whatsapp\.net$/.exec(String(mapped || ''));
+      digits = match?.[1] || null;
+    } catch { digits = null; }
+  }
+  if (!digits || !/^[1-9][0-9]{7,14}$/.test(digits)) {
     return {
       success: false,
       status: 'failed',
-      error: 'phone and message are required',
-      code: 'INVALID_PAYLOAD',
+      error: 'Destination phone identity is not verified',
+      code: 'DESTINATION_UNAVAILABLE',
+      sendAttempted: false,
       httpStatus: 400,
     };
   }
@@ -793,6 +805,8 @@ async function handleSend({ phone, message, idempotencyKey }) {
     const startedAt = Date.now();
     const senderDigits = ownAccountDigits();
     const release = pendingRetry.reserve({ id: messageId, remoteJid: jid, fromMe: true });
+    // Register before the async send; a receipt can arrive before sendMessage resolves.
+    deliveryEvidence.recordSent({id:messageId,remoteJid:jid,fromMe:true},jid);
     let result;
     try {
       result = await sendingSocket.sendMessage(jid, { text }, { messageId });
@@ -869,6 +883,11 @@ process.on('message', async (msg) => {
   try {
     if (type === 'getStatus') {
       process.send?.({ type: 'reply', requestId, ok: true, status: getStatus() });
+      return;
+    }
+    if (type === 'getDeliveryEvidence') {
+      const ids=Array.isArray(msg.ids)?msg.ids.filter(id=>typeof id==='string'&&id.length<=256).slice(0,50):[];
+      process.send?.({type:'reply',requestId,ok:true,records:deliveryEvidence.lookup(ids)});
       return;
     }
     if (type === 'getQr') {

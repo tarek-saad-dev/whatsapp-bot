@@ -8,15 +8,17 @@ function jid(value) {
 export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs = 30 * 60_000 } = {}) {
   let connected = false, inboundAt = null, deliveredAt = null;
   let pending = new Map();
+  const confirmed = new Map();
   function setConnected(value) {
     if (connected === value) return;
     connected = value;
-    pending.clear();
+    pending.clear(); confirmed.clear();
     inboundAt = deliveredAt = null;
   }
   function sweep() {
     const cutoff = now();
     for (const [id, entry] of pending) if (entry.expiresAt <= cutoff) pending.delete(id);
+    for (const [id, entry] of confirmed) if (entry.expiresAt <= cutoff) confirmed.delete(id);
   }
   function recordInbound(key, type, plaintext) {
     if (!connected || type !== 'notify' || !plaintext || key?.fromMe !== false || !key?.id || !jid(key.remoteJid)) return false;
@@ -28,7 +30,11 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     sweep();
     const addresses = new Set([jid(key.remoteJid), jid(key.remoteJidAlt), jid(originalJid)].filter(Boolean));
     const id = String(key.id);
-    if (pending.has(id)) return false;
+    if (confirmed.has(id)) return false;
+    if (pending.has(id)) {
+      for (const address of addresses) pending.get(id).addresses.add(address);
+      return false;
+    }
     pending.set(id, { addresses, expiresAt: now() + ttlMs });
     while (pending.size > maxEntries) pending.delete(pending.keys().next().value);
     return true;
@@ -40,6 +46,8 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     const entry = pending.get(id);
     if (!entry || !entry.addresses.has(jid(key.remoteJid))) return false;
     pending.delete(id);
+    confirmed.set(id, {expiresAt: now()+ttlMs});
+    while (confirmed.size > maxEntries) confirmed.delete(confirmed.keys().next().value);
     deliveredAt = new Date(now()).toISOString();
     return true;
   }
@@ -48,5 +56,9 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     return { status: !connected ? 'NOT_CONNECTED' : inboundAt && deliveredAt ? 'BOTH_OBSERVED' : inboundAt ? 'INBOUND_OBSERVED' : deliveredAt ? 'OUTBOUND_DELIVERY_OBSERVED' : 'UNVERIFIED',
       lastLivePlaintextAt: inboundAt, lastOutboundDeliveryAckAt: deliveredAt, pendingReceiptCount: pending.size };
   }
-  return { setConnected, recordInbound, recordSent, recordUpdate, snapshot };
+  function lookup(ids) {
+    sweep();
+    return ids.map(id=>({id,status: confirmed.has(id) ? 'DELIVERED' : pending.has(id) ? 'UNCONFIRMED' : 'UNKNOWN'}));
+  }
+  return { setConnected, recordInbound, recordSent, recordUpdate, snapshot, lookup };
 }

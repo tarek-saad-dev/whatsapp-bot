@@ -109,6 +109,14 @@ router.get('/:accountKey/qr', (req, res) => {
   }
 });
 
+router.post('/:accountKey/delivery-evidence', async (req,res)=>{
+  const accountKey=parseAccountKey(req,res); if(!accountKey)return;
+  const ids=req.body?.ids;
+  if(!Array.isArray(ids)||ids.length>50||ids.some(id=>typeof id!=='string'||!id.length||id.length>256)) return res.status(400).json({success:false,code:'INVALID_PAYLOAD'});
+  try { return res.json({records:await getWhatsAppAccountManager().getDeliveryEvidence(accountKey,ids)}); }
+  catch {return res.status(503).json({success:false,code:'EVIDENCE_UNAVAILABLE'});}
+});
+
 router.post('/:accountKey/send', async (req, res) => {
   const accountKey = parseAccountKey(req, res);
   if (!accountKey) return;

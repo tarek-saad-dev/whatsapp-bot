@@ -403,6 +403,12 @@ function createV7WorkerProvider({
     return { accountKey, qr: lastQr, qrAvailable: Boolean(lastQr) };
   }
 
+  async function getDeliveryEvidence(ids) {
+    if (!child?.connected) return [];
+    const reply=await sendIpc({type:'getDeliveryEvidence',ids},3000);
+    return Array.isArray(reply.records)?reply.records:[];
+  }
+
   async function send(phone, message, { idempotencyKey } = {}) {
     const state = lastStatus.state;
     if (state === CONNECTION_STATES.LOGGED_OUT) {
@@ -461,6 +467,7 @@ function createV7WorkerProvider({
     getStatus,
     getQr,
     refreshQr,
+    getDeliveryEvidence,
     send,
     // test hooks
     _outboundObservedPoster: outboundObservedPoster,

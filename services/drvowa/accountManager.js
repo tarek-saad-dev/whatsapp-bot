@@ -296,6 +296,12 @@ function createWhatsAppAccountManager({
     };
   }
 
+  async function getDeliveryEvidence(accountKey, ids) {
+    assertEnabled();
+    const entry=accounts.get(requireValidKey(accountKey));
+    return typeof entry?.provider.getDeliveryEvidence==='function' ? entry.provider.getDeliveryEvidence(ids) : [];
+  }
+
   async function send(accountKey, payload) {
     assertEnabled();
     const key = requireValidKey(accountKey);
@@ -394,6 +400,7 @@ function createWhatsAppAccountManager({
     stop,
     status,
     qr,
+    getDeliveryEvidence,
     send,
     listAccountKeys,
     getAuthDir,
