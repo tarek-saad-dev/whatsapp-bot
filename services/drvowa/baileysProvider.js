@@ -209,7 +209,8 @@ function createBaileysProvider({
 
   function deriveState() {
     if (explicitState === CONNECTION_STATES.STARTING
-      || explicitState === CONNECTION_STATES.STOPPING) {
+      || explicitState === CONNECTION_STATES.STOPPING
+      || explicitState === CONNECTION_STATES.STOPPED) {
       return explicitState;
     }
     const status = transport.getStatus();
@@ -245,6 +246,11 @@ function createBaileysProvider({
       lastErrorCode = 'START_FAILED';
       throw err;
     }
+  }
+
+  async function logout() {
+    await transport.logout();
+    explicitState=CONNECTION_STATES.LOGGED_OUT;
   }
 
   async function stop() {
@@ -428,6 +434,7 @@ function createBaileysProvider({
     authDir,
     start,
     stop,
+    logout,
     send,
     getStatus,
     getQr,

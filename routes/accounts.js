@@ -77,6 +77,12 @@ router.post('/:accountKey/stop', async (req, res) => {
   }
 });
 
+router.post('/:accountKey/unlink', async (req,res)=>{
+  const accountKey=parseAccountKey(req,res); if(!accountKey)return;
+  try {const status=await getWhatsAppAccountManager().unlink(accountKey);return res.json({success:true,status});}
+  catch(err){return res.status(err.status||503).json({success:false,code:err.code||'UNLINK_FAILED',error:'WhatsApp unlink could not be confirmed'});}
+});
+
 router.get('/:accountKey/status', (req, res) => {
   const accountKey = parseAccountKey(req, res);
   if (!accountKey) return;

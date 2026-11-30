@@ -122,6 +122,28 @@ describe('managed account reconnection', () => {
     expect(provider.start).toHaveBeenCalledTimes(1);
   });
 
+  it('explicit unlink logs out and stops before resetting only that account; next connect creates fresh QR',async()=>{
+    const order=[];
+    const old={getStatus:()=>({state:'READY',ready:true}),start:vi.fn(async()=>({state:'READY',ready:true})),logout:vi.fn(async()=>{order.push('logout')}),stop:vi.fn(async()=>{order.push('stop');return {state:'STOPPED',ready:false}})};
+    const fresh={getStatus:()=>({state:'QR_REQUIRED',ready:false}),start:vi.fn(async()=>({state:'QR_REQUIRED',ready:false,qrAvailable:true}))};
+    const reset=vi.fn(()=>order.push('reset'));
+    const {manager}=setup(vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(fresh),reset);
+    await manager.start('salon-unlink');
+    expect((await manager.unlink('salon-unlink')).state).toBe('STOPPED');
+    expect(order).toEqual(['logout','stop','reset']);
+    expect(reset).toHaveBeenCalledWith('/tmp/managed-accounts/salon-unlink');
+    expect((await manager.start('salon-unlink',{rePair:true})).state).toBe('QR_REQUIRED');
+  });
+  it('never resets credentials on logout failure or ordinary operational stop',async()=>{
+    const provider={getStatus:()=>({state:'READY',ready:true}),start:vi.fn(async()=>({state:'READY',ready:true})),logout:vi.fn(async()=>{throw Error('logout failed')}),stop:vi.fn(async()=>({state:'STOPPED',ready:false}))};
+    const {manager,resetLoggedOutAuth}=setup(()=>provider);
+    await manager.start('salon-unlink-failure');
+    await expect(manager.unlink('salon-unlink-failure')).rejects.toThrow('logout failed');
+    expect(resetLoggedOutAuth).not.toHaveBeenCalled();
+    await manager.stop('salon-unlink-failure');
+    expect(resetLoggedOutAuth).not.toHaveBeenCalled();
+  });
+
   it('keeps inbox, labels, and idempotency files while cleaning Baileys auth only', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drvo-reauth-'));
     try {
