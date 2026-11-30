@@ -318,6 +318,13 @@ function createV7WorkerProvider({
     return getStatus();
   }
 
+  async function logout() {
+    if (!child?.connected || !lastStatus.ready) throw Object.assign(new Error('Session not ready'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
+    const reply=await sendIpc({type:'logout'},20_000);
+    if(reply.status?.state!==CONNECTION_STATES.LOGGED_OUT) throw Object.assign(new Error('Logout not confirmed'),{code:'UNLINK_FAILED'});
+    applyStatus(reply.status);
+  }
+
   async function stop() {
     outboundObservationWorker.stop();
     if (!child) {
@@ -357,6 +364,7 @@ function createV7WorkerProvider({
         resolve();
       });
     });
+    if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'),{code:'WORKER_STOP_PENDING',status:409});
     lastStatus = {
       ...lastStatus,
       state: CONNECTION_STATES.STOPPED,
@@ -464,6 +472,7 @@ function createV7WorkerProvider({
     runtimeEngine: 'BAILEYS_V7',
     start,
     stop,
+    logout,
     getStatus,
     getQr,
     refreshQr,

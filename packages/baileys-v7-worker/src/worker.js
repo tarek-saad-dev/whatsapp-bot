@@ -896,6 +896,15 @@ process.on('message', async (msg) => {
       process.send?.({ type: 'reply', requestId, ok: true, result });
       return;
     }
+    if (type === 'logout') {
+      const current=sock;
+      if(!current || !snapshot.ready) throw Object.assign(new Error('Session not ready'),{code:'UNLINK_SESSION_UNAVAILABLE'});
+      await current.logout('User requested unlink');
+      if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
+      snapshot.qr=null;snapshot.qrAvailable=false;setState('LOGGED_OUT');
+      process.send?.({type:'reply',requestId,ok:true,status:getStatus()});
+      return;
+    }
     if (type === 'stop') {
       process.send?.({ type: 'reply', requestId, ok: true, status: getStatus() });
       await shutdown();

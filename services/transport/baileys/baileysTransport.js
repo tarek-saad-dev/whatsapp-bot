@@ -1130,6 +1130,13 @@ function createBaileysTransport({
         return getStatus();
     }
 
+    async function logout() {
+        const current=sock;
+        if(!current || !ready) throw Object.assign(new Error('Session not ready'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
+        await current.logout('User requested unlink');
+        loggedOut=true;ready=false;clearReconnectTimer();
+    }
+
     async function stop() {
         stopping = true;
         listening = false;
@@ -1264,6 +1271,7 @@ function createBaileysTransport({
     return {
         start,
         stop,
+        logout,
         send,
         isReady,
         getStatus,

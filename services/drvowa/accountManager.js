@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const fs = require('fs');
 const { createSendQueue } = require('../sendQueue');
 const { validateAccountKey } = require('./accountKey');
 const { createBaileysProvider } = require('./baileysProvider');
@@ -48,6 +49,8 @@ function createWhatsAppAccountManager({
   const accounts = new Map();
   // Coalesce concurrent start requests for the same account.
   const starts = new Map();
+  const unlinks = new Map();
+  function unlinkBusy() { return Object.assign(new Error('Account unlink is in progress'), {code:'ACCOUNT_UNLINK_BUSY',status:409}); }
 
   function assertEnabled() {
     if (!enabled()) {
@@ -212,6 +215,7 @@ function createWhatsAppAccountManager({
 
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
+    if (unlinks.has(key)) throw unlinkBusy();
     if (starts.has(key)) return starts.get(key);
     const attempt = startOnce(key, options);
     starts.set(key, attempt);
@@ -225,6 +229,7 @@ function createWhatsAppAccountManager({
   async function stop(accountKey) {
     assertEnabled();
     const key = requireValidKey(accountKey);
+    if (unlinks.has(key)) throw unlinkBusy();
     const engine = accounts.get(key)?.runtimeEngine
       || (registry.getRuntimeEngine ? registry.getRuntimeEngine(key) : RUNTIME_ENGINE_V6);
     persistDesired(key, DESIRED_STOPPED, engine);
@@ -247,6 +252,39 @@ function createWhatsAppAccountManager({
     const status = await entry.provider.stop();
     accounts.delete(key);
     return { ...status, runtimeEngine: entry.runtimeEngine };
+  }
+
+  // Explicit customer unlink is distinct from operational stop/recovery.
+  // Never erase active credentials: require successful provider logout (or
+  // verified LOGGED_OUT), stopped worker and released ownership first.
+  async function unlink(accountKey) {
+    assertEnabled();
+    const key = requireValidKey(accountKey);
+    if (unlinks.has(key)) return unlinks.get(key);
+    if (starts.has(key)) throw unlinkBusy();
+    const entry=accounts.get(key);
+    if (!entry) throw Object.assign(new Error('No live session to unlink; reconnect or remove the linked device in WhatsApp'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
+    const attempt=Promise.resolve().then(async()=>{
+      const current=entry.provider.getStatus();
+      if (current.state!==CONNECTION_STATES.LOGGED_OUT && (current.state!==CONNECTION_STATES.READY || typeof entry.provider.logout!=='function')) {
+        throw Object.assign(new Error('Session is not ready for verified logout'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
+      }
+      const stats=entry.queue.getStats?.();
+      if(stats && (stats.active||stats.queued)) throw Object.assign(new Error('Messages are still being sent'),{code:'UNLINK_SEND_BUSY',status:409});
+      // Do not acknowledge unlink if durable stopped intent cannot be written.
+      registry.setDesiredState(key,DESIRED_STOPPED,{runtimeEngine:entry.runtimeEngine});
+      if(current.state!==CONNECTION_STATES.LOGGED_OUT) await entry.provider.logout();
+      const stopped=await entry.provider.stop();
+      if(stopped?.state!==CONNECTION_STATES.STOPPED || stopped.ready) throw Object.assign(new Error('Worker has not stopped'),{code:'WORKER_STOP_PENDING',status:409});
+      const base=entry.runtimeEngine===RUNTIME_ENGINE_V7?authBaseDirV7:authBaseDir;
+      const dir=path.join(base,key);
+      if(entry.runtimeEngine===RUNTIME_ENGINE_V7 && fs.existsSync(path.join(dir,'.owner.lock'))) throw Object.assign(new Error('Worker still owns auth'),{code:'WORKER_STOP_PENDING',status:409});
+      resetLoggedOutAuth(dir);
+      accounts.delete(key);
+      return {...stopped, runtimeEngine:entry.runtimeEngine, ready:false, qrAvailable:false, lastErrorCode:null};
+    });
+    unlinks.set(key,attempt);
+    try{return await attempt;}finally{if(unlinks.get(key)===attempt)unlinks.delete(key);}
   }
 
   function status(accountKey) {
@@ -316,6 +354,7 @@ function createWhatsAppAccountManager({
       };
     }
 
+    if (unlinks.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
     const current = entry.provider.getStatus();
     if (current.state === CONNECTION_STATES.LOGGED_OUT) {
       markLoggedOutStopped(key);
@@ -351,9 +390,7 @@ function createWhatsAppAccountManager({
     }
 
     try {
-      return await entry.queue.enqueue(() => entry.provider.send(phone, message, {
-        idempotencyKey,
-      }));
+      return await entry.queue.enqueue(() => unlinks.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
     } catch (err) {
       if (err && err.code === 'QUEUE_FULL') {
         return {
@@ -398,6 +435,7 @@ function createWhatsAppAccountManager({
   return {
     start,
     stop,
+    unlink,
     status,
     qr,
     getDeliveryEvidence,

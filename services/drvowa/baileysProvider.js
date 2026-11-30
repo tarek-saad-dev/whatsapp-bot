@@ -247,6 +247,11 @@ function createBaileysProvider({
     }
   }
 
+  async function logout() {
+    await transport.logout();
+    explicitState=CONNECTION_STATES.LOGGED_OUT;
+  }
+
   async function stop() {
     explicitState = CONNECTION_STATES.STOPPING;
     outboundObservationWorker.stop();
@@ -428,6 +433,7 @@ function createBaileysProvider({
     authDir,
     start,
     stop,
+    logout,
     send,
     getStatus,
     getQr,
