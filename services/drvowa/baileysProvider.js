@@ -209,7 +209,8 @@ function createBaileysProvider({
 
   function deriveState() {
     if (explicitState === CONNECTION_STATES.STARTING
-      || explicitState === CONNECTION_STATES.STOPPING) {
+      || explicitState === CONNECTION_STATES.STOPPING
+      || explicitState === CONNECTION_STATES.STOPPED) {
       return explicitState;
     }
     const status = transport.getStatus();

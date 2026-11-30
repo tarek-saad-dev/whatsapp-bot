@@ -50,6 +50,7 @@ function createWhatsAppAccountManager({
   // Coalesce concurrent start requests for the same account.
   const starts = new Map();
   const unlinks = new Map();
+  const stops = new Map();
   function unlinkBusy() { return Object.assign(new Error('Account unlink is in progress'), {code:'ACCOUNT_UNLINK_BUSY',status:409}); }
 
   function assertEnabled() {
@@ -215,7 +216,7 @@ function createWhatsAppAccountManager({
 
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
-    if (unlinks.has(key)) throw unlinkBusy();
+    if (unlinks.has(key) || stops.has(key)) throw unlinkBusy();
     if (starts.has(key)) return starts.get(key);
     const attempt = startOnce(key, options);
     starts.set(key, attempt);
@@ -229,7 +230,14 @@ function createWhatsAppAccountManager({
   async function stop(accountKey) {
     assertEnabled();
     const key = requireValidKey(accountKey);
-    if (unlinks.has(key)) throw unlinkBusy();
+    if (unlinks.has(key) || starts.has(key)) throw unlinkBusy();
+    if (stops.has(key)) return stops.get(key);
+    const attempt=stopOnce(key);
+    stops.set(key,attempt);
+    try{return await attempt;}finally{if(stops.get(key)===attempt)stops.delete(key);}
+  }
+
+  async function stopOnce(key) {
     const engine = accounts.get(key)?.runtimeEngine
       || (registry.getRuntimeEngine ? registry.getRuntimeEngine(key) : RUNTIME_ENGINE_V6);
     persistDesired(key, DESIRED_STOPPED, engine);
@@ -261,7 +269,7 @@ function createWhatsAppAccountManager({
     assertEnabled();
     const key = requireValidKey(accountKey);
     if (unlinks.has(key)) return unlinks.get(key);
-    if (starts.has(key)) throw unlinkBusy();
+    if (starts.has(key) || stops.has(key)) throw unlinkBusy();
     const entry=accounts.get(key);
     if (!entry) throw Object.assign(new Error('No live session to unlink; reconnect or remove the linked device in WhatsApp'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
     const attempt=Promise.resolve().then(async()=>{
