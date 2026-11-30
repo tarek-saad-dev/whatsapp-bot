@@ -33,6 +33,7 @@ import { createCryptoHealth } from './cryptoHealth.js';
 import { createRetryStore } from './retryStore.js';
 import { createPendingRetryBridge } from './pendingRetryBridge.js';
 import { createDeliveryEvidence } from './deliveryEvidence.js';
+import { resolveOutboundPhone, verifiedOutboundKey } from './outboundIdentity.js';
 import { createPeerCryptoHealth } from './peerCryptoHealth.js';
 import { createReconnectPolicy } from './reconnectPolicy.js';
 import { createIncidentMonitor } from './incidentMonitor.js';
@@ -227,16 +228,6 @@ async function maybeObserveOutbound(msg) {
   }));
 }
 
-function normalizePhoneDigits(phone) {
-  // Never reinterpret a WhatsApp LID or arbitrary address as phone digits.
-  const raw = String(phone || '').trim();
-  if (!/^\+?[0-9][0-9 ()-]*$/.test(raw)) return null;
-  let digits = raw.replace(/\D/g, '');
-  if (digits.length === 11 && digits.startsWith('01')) {
-    digits = `2${digits}`;
-  }
-  return digits;
-}
 
 async function maybeDeliver(msg, upsertType) {
   if (!deliverer) return;
@@ -732,6 +723,16 @@ async function startSocket() {
     }
     if (changed) emitStatus();
   });
+  sock.ev.on('message-receipt.update', updates => {
+    if (sock !== currentSocket || stopping || closed) return;
+    let changed=false;
+    for (const item of Array.isArray(updates)?updates:[]) {
+      const receipt=item?.receipt;
+      if (!receipt?.userJid || !receipt.receiptTimestamp && !receipt.readTimestamp && !receipt.playedTimestamp) continue;
+      if (deliveryEvidence.recordUpdate({...item.key,remoteJid:receipt.userJid},3)) changed=true;
+    }
+    if(changed) emitStatus();
+  });
   sock.ev.on('messaging-history.set', onHistorySet);
   sock.ev.on('labels.edit', scheduleLabelEdit);
   sock.ev.on('labels.association', scheduleLabelAssociation);
@@ -757,15 +758,7 @@ async function handleSend({ phone, message, idempotencyKey }) {
       httpStatus: 409,
     };
   }
-  const raw = String(phone || '').trim();
-  let digits = normalizePhoneDigits(raw);
-  if (/^[0-9]+@lid$/.test(raw)) {
-    try {
-      const mapped = await sock?.signalRepository?.lidMapping?.getPNForLID?.(raw);
-      const match = /^([1-9][0-9]{7,14})(?::[0-9]+)?@s\.whatsapp\.net$/.exec(String(mapped || ''));
-      digits = match?.[1] || null;
-    } catch { digits = null; }
-  }
+  const digits = await resolveOutboundPhone(phone, lid=>sock?.signalRepository?.lidMapping?.getPNForLID?.(lid));
   if (!digits || !/^[1-9][0-9]{7,14}$/.test(digits)) {
     return {
       success: false,
@@ -814,17 +807,12 @@ async function handleSend({ phone, message, idempotencyKey }) {
     } finally {
       release();
     }
-    if (sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) {
-      deliveryEvidence.recordSent(result?.key, jid);
+    const acceptedKey = verifiedOutboundKey(result?.key, messageId, digits);
+    if (acceptedKey && sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) {
+      deliveryEvidence.recordSent(acceptedKey, jid);
       emitStatus();
     }
-    let providerMessageId = null;
-    if (result && typeof result === 'object') {
-      if (result.key && result.key.id) providerMessageId = String(result.key.id);
-      else if (Array.isArray(result) && result[0]?.key?.id) {
-        providerMessageId = String(result[0].key.id);
-      }
-    }
+    const providerMessageId = acceptedKey ? String(acceptedKey.id) : null;
     // Capture accepted campaign sends even when WhatsApp emits no own echo.
     // Never convert a successful send into a failed/ambiguous send on capture error.
     try {
