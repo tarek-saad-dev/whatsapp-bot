@@ -33,6 +33,7 @@ import { createCryptoHealth } from './cryptoHealth.js';
 import { createRetryStore } from './retryStore.js';
 import { createPendingRetryBridge } from './pendingRetryBridge.js';
 import { createDeliveryEvidence } from './deliveryEvidence.js';
+import { resolveOutboundPhone, verifiedOutboundKey } from './outboundIdentity.js';
 import { createPeerCryptoHealth } from './peerCryptoHealth.js';
 import { createReconnectPolicy } from './reconnectPolicy.js';
 import { createIncidentMonitor } from './incidentMonitor.js';
@@ -227,13 +228,6 @@ async function maybeObserveOutbound(msg) {
   }));
 }
 
-function normalizePhoneDigits(phone) {
-  let digits = String(phone || '').replace(/\D/g, '');
-  if (digits.length === 11 && digits.startsWith('01')) {
-    digits = `2${digits}`;
-  }
-  return digits;
-}
 
 async function maybeDeliver(msg, upsertType) {
   if (!deliverer) return;
@@ -729,6 +723,16 @@ async function startSocket() {
     }
     if (changed) emitStatus();
   });
+  sock.ev.on('message-receipt.update', updates => {
+    if (sock !== currentSocket || stopping || closed) return;
+    let changed=false;
+    for (const item of Array.isArray(updates)?updates:[]) {
+      const receipt=item?.receipt;
+      if (!receipt?.userJid || !receipt.receiptTimestamp && !receipt.readTimestamp && !receipt.playedTimestamp) continue;
+      if (deliveryEvidence.recordUpdate({...item.key,remoteJid:receipt.userJid},3)) changed=true;
+    }
+    if(changed) emitStatus();
+  });
   sock.ev.on('messaging-history.set', onHistorySet);
   sock.ev.on('labels.edit', scheduleLabelEdit);
   sock.ev.on('labels.association', scheduleLabelAssociation);
@@ -754,13 +758,14 @@ async function handleSend({ phone, message, idempotencyKey }) {
       httpStatus: 409,
     };
   }
-  const digits = normalizePhoneDigits(phone);
-  if (!digits || digits.length < 8) {
+  const digits = await resolveOutboundPhone(phone, lid=>sock?.signalRepository?.lidMapping?.getPNForLID?.(lid));
+  if (!digits || !/^[1-9][0-9]{7,14}$/.test(digits)) {
     return {
       success: false,
       status: 'failed',
-      error: 'phone and message are required',
-      code: 'INVALID_PAYLOAD',
+      error: 'Destination phone identity is not verified',
+      code: 'DESTINATION_UNAVAILABLE',
+      sendAttempted: false,
       httpStatus: 400,
     };
   }
@@ -793,6 +798,8 @@ async function handleSend({ phone, message, idempotencyKey }) {
     const startedAt = Date.now();
     const senderDigits = ownAccountDigits();
     const release = pendingRetry.reserve({ id: messageId, remoteJid: jid, fromMe: true });
+    // Register before the async send; a receipt can arrive before sendMessage resolves.
+    deliveryEvidence.recordSent({id:messageId,remoteJid:jid,fromMe:true},jid);
     let result;
     try {
       result = await sendingSocket.sendMessage(jid, { text }, { messageId });
@@ -800,17 +807,12 @@ async function handleSend({ phone, message, idempotencyKey }) {
     } finally {
       release();
     }
-    if (sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) {
-      deliveryEvidence.recordSent(result?.key, jid);
+    const acceptedKey = verifiedOutboundKey(result?.key, messageId, digits);
+    if (acceptedKey && sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) {
+      deliveryEvidence.recordSent(acceptedKey, jid);
       emitStatus();
     }
-    let providerMessageId = null;
-    if (result && typeof result === 'object') {
-      if (result.key && result.key.id) providerMessageId = String(result.key.id);
-      else if (Array.isArray(result) && result[0]?.key?.id) {
-        providerMessageId = String(result[0].key.id);
-      }
-    }
+    const providerMessageId = acceptedKey ? String(acceptedKey.id) : null;
     // Capture accepted campaign sends even when WhatsApp emits no own echo.
     // Never convert a successful send into a failed/ambiguous send on capture error.
     try {
@@ -869,6 +871,11 @@ process.on('message', async (msg) => {
   try {
     if (type === 'getStatus') {
       process.send?.({ type: 'reply', requestId, ok: true, status: getStatus() });
+      return;
+    }
+    if (type === 'getDeliveryEvidence') {
+      const ids=Array.isArray(msg.ids)?msg.ids.filter(id=>typeof id==='string'&&id.length<=256).slice(0,50):[];
+      process.send?.({type:'reply',requestId,ok:true,records:deliveryEvidence.lookup(ids)});
       return;
     }
     if (type === 'getQr') {
