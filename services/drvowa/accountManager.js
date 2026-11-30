@@ -180,10 +180,13 @@ function createWhatsAppAccountManager({
         if (status.state === CONNECTION_STATES.READY || status.ready) {
           return { ...status, runtimeEngine: engine };
         }
-        if (status.state === CONNECTION_STATES.STARTING
+        // V7 owns the elapsed-state guard: explicit retry can recover a stale
+        // startup, but a fresh startup or valid QR is never recycled.
+        if ((status.state === CONNECTION_STATES.STARTING
           || ((status.state === CONNECTION_STATES.CONNECTING
             || status.state === CONNECTION_STATES.QR_REQUIRED)
-            && (!options.rePair || status.qrAvailable))) {
+            && (!options.rePair || status.qrAvailable)))
+          && !(engine === RUNTIME_ENGINE_V7 && options.rePair && !status.qrAvailable)) {
           return { ...status, runtimeEngine: engine };
         }
         // An explicit retry of a stale CONNECTING or QR_REQUIRED-without-QR

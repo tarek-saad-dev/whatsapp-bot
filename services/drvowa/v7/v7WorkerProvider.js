@@ -148,6 +148,16 @@ function createV7WorkerProvider({
     },
   };
   let lastQr = null;
+  let stateSince = Date.now();
+  let qrGeneration = 0;
+  function applyStatus(status) {
+    if (status.state !== lastStatus.state || status.qrAvailable !== lastStatus.qrAvailable) {
+      if (status.state !== lastStatus.state) stateSince = Date.now();
+      lastQr = null;
+      qrGeneration++;
+    }
+    lastStatus = { ...lastStatus, ...status, authDir };
+  }
   let requestSeq = 0;
   /** @type {Map<number, { resolve: Function, reject: Function, timer: NodeJS.Timeout }>} */
   const pending = new Map();
@@ -193,7 +203,7 @@ function createV7WorkerProvider({
   function handleChildMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'status' && msg.status) {
-      lastStatus = { ...lastStatus, ...msg.status, authDir };
+      applyStatus(msg.status);
       if (lastStatus.state === CONNECTION_STATES.LOGGED_OUT && typeof onLoggedOut === 'function') {
         try {
           onLoggedOut();
@@ -251,6 +261,7 @@ function createV7WorkerProvider({
       }
       pending.clear();
       child = null;
+      lastQr = null; qrGeneration++;
       if (lock) {
         lock.release();
         lock = null;
@@ -271,18 +282,21 @@ function createV7WorkerProvider({
   async function start({ retry = false } = {}) {
     // Explicit user retry may restart a failed worker, but never clear its
     // credentials or cycle a healthy socket / live QR. Wait for actual exit.
-    if (retry && child && [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state)) {
+    const stalled = [CONNECTION_STATES.STARTING, CONNECTION_STATES.CONNECTING, CONNECTION_STATES.QR_REQUIRED].includes(lastStatus.state)
+      && !lastStatus.qrAvailable && Date.now() - stateSince >= 90_000;
+    if (retry && child && !lastStatus.ready && (stalled || [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state))) {
       await stop();
       if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });
     }
     if (child && child.connected) {
       const reply = await sendIpc({ type: 'getStatus' });
-      lastStatus = { ...lastStatus, ...reply.status, authDir };
+      applyStatus(reply.status);
       outboundObservationWorker.start();
       return getStatus();
     }
     if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });
-    lastStatus = { ...lastStatus, state: CONNECTION_STATES.STARTING, ready: false, qrAvailable: false, lastErrorCode: null };
+    applyStatus({ state: CONNECTION_STATES.STARTING, ready: false, qrAvailable: false, lastErrorCode: null });
+    stateSince=Date.now(); lastQr=null; qrGeneration++;
     try { spawnWorker(); } catch (err) {
       if (!child && lock) { lock.release(); lock = null; }
       lastStatus = { ...lastStatus, state: CONNECTION_STATES.ERROR, ready: false, lastErrorCode: err.code || 'START_FAILED' };
@@ -292,7 +306,7 @@ function createV7WorkerProvider({
     await new Promise((r) => setTimeout(r, 500));
     try {
       const reply = await sendIpc({ type: 'getStatus' }, 20_000);
-      lastStatus = { ...lastStatus, ...reply.status, authDir };
+      applyStatus(reply.status);
     } catch (err) {
       lastStatus = {
         ...lastStatus,
@@ -377,14 +391,16 @@ function createV7WorkerProvider({
   }
 
   function getQr() {
-    return lastQr || lastStatus.qr || null;
+    return child?.connected && lastStatus.state === CONNECTION_STATES.QR_REQUIRED && lastStatus.qrAvailable ? lastQr : null;
   }
 
   async function refreshQr() {
-    if (!child) return { accountKey, qr: null, qrAvailable: false };
+    if (!child?.connected || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED || !lastStatus.qrAvailable) return { accountKey, qr: null, qrAvailable: false };
+    const owner = child; const generation = qrGeneration;
     const reply = await sendIpc({ type: 'getQr' });
+    if (owner !== child || generation !== qrGeneration || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED || !lastStatus.qrAvailable) return { accountKey, qr: null, qrAvailable: false };
     lastQr = reply.qr?.qr || null;
-    return reply.qr;
+    return { accountKey, qr: lastQr, qrAvailable: Boolean(lastQr) };
   }
 
   async function send(phone, message, { idempotencyKey } = {}) {

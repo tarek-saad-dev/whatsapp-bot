@@ -56,6 +56,15 @@ describe('managed account reconnection', () => {
     expect(resetLoggedOutAuth).not.toHaveBeenCalled();
   });
 
+  it('forwards explicit V7 retry for STARTING without QR to provider elapsed-state guard', async () => {
+    const provider = {getStatus: () => ({state:'STARTING',ready:false,qrAvailable:false}),start:vi.fn(async()=>({state:'STARTING',ready:false})),stop:vi.fn()};
+    const {manager,resetLoggedOutAuth}=setup(()=>provider);
+    await manager.start('salon-stale', {runtimeEngine:'BAILEYS_V7'});
+    await manager.start('salon-stale', {runtimeEngine:'BAILEYS_V7',rePair:true});
+    expect(provider.start).toHaveBeenLastCalledWith({retry:true});
+    expect(resetLoggedOutAuth).not.toHaveBeenCalled();
+  });
+
   it('requires an explicit re-pair before clearing verified logged-out auth', async () => {
     const old = {
       getStatus: () => ({ state: 'LOGGED_OUT', ready: false }),
