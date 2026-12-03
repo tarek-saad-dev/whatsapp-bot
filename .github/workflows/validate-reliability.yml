@@ -73,4 +73,42 @@ jobs:
                   if token in line: counts[label]+=1
           print("redacted_7day_counts="+json.dumps(dict(counts),sort_keys=True))
           '
+          # Restrict to a single CUT business match, read-only, never print account keys.
+          cd /home/drvowa/app
+          node --env-file=.env.production.local --input-type=module <<'CUT_CHECK'
+          import sql from "mssql";
+          import {execFileSync} from "node:child_process";
+          let pool;
+          const bool=(x,d)=>x==null?d:["true","1","yes"].includes(x.toLowerCase());
+          const safeCode=x=>typeof x==="string"&&/^[A-Z0-9_]{1,80}$/.test(x)?x:null;
+          const safeTime=x=>typeof x==="string"&&Number.isFinite(Date.parse(x))?new Date(x).toISOString():null;
+          try {
+            pool=await new sql.ConnectionPool({server:process.env.DB_SERVER,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,options:{encrypt:bool(process.env.DB_ENCRYPT,true),trustServerCertificate:bool(process.env.DB_TRUST_SERVER_CERTIFICATE,false)},connectionTimeout:10000,requestTimeout:10000}).connect();
+            const q=await pool.request().query(`
+              SELECT TOP (20) b.BusinessID,c.ExternalAccountKey,c.RuntimeEngine,c.Status,c.IsActive
+              FROM dbo.TblBusiness b JOIN dbo.TblChannelConnection c ON c.BusinessID=b.BusinessID
+              WHERE c.Channel=N'WHATSAPP' AND c.Provider=N'BAILEYS'
+              AND (LOWER(b.Slug) IN (N'cut',N'cut-salon',N'cut-saloon',N'cutsalon',N'cutsaloon') OR LOWER(b.Name) IN (N'cut',N'cut salon',N'cut saloon',N'cutsalon',N'cutsaloon') OR LOWER(b.Name) LIKE N'cut salon %')
+              AND c.ExternalAccountKey IS NOT NULL`);
+            if(new Set(q.recordset.map(r=>r.BusinessID)).size!==1){console.log("CUT_MATCH_UNAVAILABLE_OR_AMBIGUOUS");}
+            else {
+              const journal=execFileSync("journalctl",["-u","whatsapp-bot.service","--since","7 days ago","-n","25000","--no-pager","-o","cat"],{encoding:"utf8",maxBuffer:32*1024*1024});
+              for(const row of q.recordset.slice(0,5)){
+                const key=String(row.ExternalAccountKey);
+                if(!/^[A-Za-z0-9_-]{1,64}$/.test(key))continue;
+                const url=process.env.WHATSAPP_RUNTIME_BASE_URL?.replace(/\/$/,"");
+                if(!url||!process.env.DRVOWA_RUNTIME_TOKEN){console.log("CUT_RUNTIME_CONFIG_UNAVAILABLE");break;}
+                const res=await fetch(url+"/api/accounts/"+encodeURIComponent(key)+"/status",{headers:{Authorization:"Bearer "+process.env.DRVOWA_RUNTIME_TOKEN},signal:AbortSignal.timeout(8000)});
+                if(!res.ok){console.log("CUT_RUNTIME_STATUS_HTTP_"+res.status);continue;}
+                const body=await res.json(),s=body.status||{};
+                const lines=journal.split("\n").filter(l=>l.includes(key));
+                const exits=lines.filter(l=>l.includes("[v7-worker] exited")).length;
+                const loggedOut=lines.filter(l=>l.includes("account_logged_out")).length;
+                console.log("CUT_SCOPED_STATUS="+JSON.stringify({engine:safeCode(s.runtimeEngine||row.RuntimeEngine),dbState:safeCode(row.Status),dbActive:Boolean(row.IsActive),runtimeState:safeCode(s.state),ready:s.ready===true,qrAvailable:s.qrAvailable===true,lastConnected:safeTime(s.lastConnectedAt),lastDisconnected:safeTime(s.lastDisconnectAt),disconnectCode:Number.isInteger(s.lastDisconnectCode)?s.lastDisconnectCode:null,errorCode:safeCode(s.lastErrorCode),reconnectAttempts:Number(s.reconnectAttempts)||0,socketRecovery:safeCode(s.socketRecovery?.action),workerExitsExactLine:exits,loggedOutExactLine:loggedOut}));
+              }
+              const incidents=await pool.request().input("business",sql.UniqueIdentifier,q.recordset[0].BusinessID).query(`SELECT DetailCode,Status,COUNT(*) AS n FROM dbo.TblReliabilityIncident WHERE BusinessID=@business AND IncidentKind=N'WHATSAPP_RUNTIME_INCIDENT' AND DetectedAtUtc>=DATEADD(day,-7,SYSUTCDATETIME()) GROUP BY DetailCode,Status`);
+              console.log("CUT_7DAY_INCIDENTS="+JSON.stringify(incidents.recordset.map(r=>({code:safeCode(r.DetailCode),state:safeCode(r.Status),count:Number(r.n)}))));
+            }
+          }catch{console.log("CUT_SCOPED_CHECK_UNAVAILABLE");}finally{if(pool)await pool.close();}
+          CUT_CHECK
           REMOTE
