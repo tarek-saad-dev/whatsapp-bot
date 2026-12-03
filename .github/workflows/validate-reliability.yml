@@ -35,8 +35,9 @@ jobs:
       - name: Install runtime dependencies
         run: npm ci --ignore-scripts
       - name: WhatsApp reconnect and re-pair regression tests
-        run: npx vitest run tests/unit/account-reconnect.test.js tests/unit/v7-qr-lifecycle.test.js
+        run: npx vitest run tests/unit/account-reconnect.test.js tests/unit/v7-qr-lifecycle.test.js tests/unit/managed-connection-supervisor.test.js tests/unit/drvowaManagedRecovery.test.js tests/unit/baileysTransport.test.js
       - name: Install Baileys v7 worker dependencies
         run: npm --prefix packages/baileys-v7-worker ci --ignore-scripts
       - name: History and media sync regression tests
         run: npm --prefix packages/baileys-v7-worker test
+

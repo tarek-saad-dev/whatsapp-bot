@@ -144,6 +144,22 @@ describe('managed account reconnection', () => {
     expect(resetLoggedOutAuth).not.toHaveBeenCalled();
   });
 
+  it('automatic recovery is fenced by desired state, QR, and logout; never clears auth',async()=>{
+    let state='ERROR',desired='RUNNING',recoverEligible=true;
+    const provider={getStatus:()=>({state,ready:state==='READY',qrAvailable:state==='QR_REQUIRED',recoveryEligible:recoverEligible}),start:vi.fn(async()=>({state,ready:false})),stop:vi.fn()};
+    const registry={getDesiredState:()=>desired,getRuntimeEngine:()=> 'BAILEYS_V7',setDesiredState:vi.fn()};
+    const reset=vi.fn();
+    const manager=createWhatsAppAccountManager({enabled:()=>true,registry,createV7Provider:()=>provider,resetLoggedOutAuth:reset,createQueue:()=>({getStats:()=>({active:0,queued:0})})});
+    await manager.start('wa_recover',{runtimeEngine:'BAILEYS_V7'});
+    expect(await manager.recoverConnection('wa_recover')).toBe(true);
+    expect(provider.start).toHaveBeenLastCalledWith({retry:true,automatic:true});
+    desired='STOPPED';expect(await manager.recoverConnection('wa_recover')).toBe(false);
+    desired='RUNNING';state='QR_REQUIRED';expect(await manager.recoverConnection('wa_recover')).toBe(false);
+    state='LOGGED_OUT';expect(await manager.recoverConnection('wa_recover')).toBe(false);
+    state='ERROR';recoverEligible=false;expect(await manager.recoverConnection('wa_recover')).toBe(false);
+    expect(reset).not.toHaveBeenCalled();
+  });
+
   it('keeps inbox, labels, and idempotency files while cleaning Baileys auth only', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drvo-reauth-'));
     try {

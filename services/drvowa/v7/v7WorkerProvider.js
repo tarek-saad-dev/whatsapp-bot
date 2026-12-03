@@ -71,7 +71,8 @@ function acquireAuthLock(authDir) {
       try {
         process.kill(ownerPid, 0);
         // still alive
-      } catch {
+      } catch (err) {
+        if(err?.code!=='ESRCH') throw err;
         try {
           fs.unlinkSync(lockPath);
         } catch {
@@ -149,8 +150,12 @@ function createV7WorkerProvider({
   };
   let lastQr = null;
   let stateSince = Date.now();
+  let lastHeartbeat = Date.now();
+  let intentionalStop = false;
   let qrGeneration = 0;
   function applyStatus(status) {
+    if(!status || typeof status!=='object')return;
+    lastHeartbeat=Date.now();
     if (status.state !== lastStatus.state || status.qrAvailable !== lastStatus.qrAvailable) {
       if (status.state !== lastStatus.state) stateSince = Date.now();
       lastQr = null;
@@ -179,7 +184,8 @@ function createV7WorkerProvider({
         reject(Object.assign(new Error('V7 worker IPC timeout'), { code: 'IPC_TIMEOUT' }));
       }, timeoutMs);
       pending.set(requestId, { resolve, reject, timer });
-      child.send({ ...message, requestId });
+      try { child.send({ ...message, requestId },err=>{if(err&&pending.has(requestId)){clearTimeout(timer);pending.delete(requestId);reject(Object.assign(new Error('Worker IPC send failed'),{code:'IPC_UNAVAILABLE'}));}}); }
+      catch(err){clearTimeout(timer);pending.delete(requestId);reject(err);}
     });
   }
 
@@ -236,6 +242,8 @@ function createV7WorkerProvider({
     if (child) {
       throw Object.assign(new Error('V7 worker already running'), { code: 'ALREADY_STARTED' });
     }
+    intentionalStop=false;
+    lastHeartbeat=Date.now();
     lock = acquireAuthLock(authDir);
     child = forkFn(workerEntry, [], {
       cwd: path.dirname(path.dirname(workerEntry)),
@@ -248,6 +256,7 @@ function createV7WorkerProvider({
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     });
     child.on('message', handleChildMessage);
+    child.on('error',err=>{logger.warn?.('[v7-worker] process_error',{accountKey,code:err?.code||'WORKER_ERROR'});});
     child.stdout?.on('data', (buf) => {
       logger.info?.('[v7-worker-stdout]', String(buf).trim().slice(0, 300));
     });
@@ -266,25 +275,32 @@ function createV7WorkerProvider({
         lock.release();
         lock = null;
       }
-      if (lastStatus.state !== CONNECTION_STATES.LOGGED_OUT
-        && lastStatus.state !== CONNECTION_STATES.STOPPED) {
-        lastStatus = {
-          ...lastStatus,
-          state: CONNECTION_STATES.STOPPED,
-          ready: false,
-          lastErrorCode: signal || `EXIT_${code}`,
-        };
+      if (lastStatus.state !== CONNECTION_STATES.LOGGED_OUT) {
+        const terminal=[401,403,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY';
+        applyStatus({state:intentionalStop?'STOPPED':'ERROR',ready:false,qrAvailable:false,lastErrorCode:intentionalStop?null:terminal?'OPERATOR_REVIEW':'WORKER_EXIT'});
       }
       logger.warn?.('[v7-worker] exited', { accountKey, code, signal });
     });
   }
 
-  async function start({ retry = false } = {}) {
+  function recoveryEligible() {
+    if(intentionalStop || lastStatus.state==='LOGGED_OUT' || lastStatus.qrAvailable) return false;
+    if([401,403,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY')return false;
+    if(lastStatus.socketRecovery?.action==='OPERATOR_REVIEW' && lastStatus.lastErrorCode!=='RECONNECT_FAILED')return false;
+    if(!child)return ['WORKER_EXIT','START_FAILED','EAGAIN','ENOMEM'].includes(lastStatus.lastErrorCode);
+    if(Date.now()-lastHeartbeat>=60_000)return true;
+    if(lastStatus.ready)return false;
+    if(lastStatus.socketRecovery?.action==='RETRY_EXHAUSTED'||['RECONNECT_FAILED','IPC_TIMEOUT','IPC_UNAVAILABLE','START_FAILED'].includes(lastStatus.lastErrorCode))return true;
+    return ['STARTING','CONNECTING','QR_REQUIRED'].includes(lastStatus.state)&&Date.now()-stateSince>=120_000;
+  }
+
+  async function start({ retry = false, automatic = false } = {}) {
     // Explicit user retry may restart a failed worker, but never clear its
     // credentials or cycle a healthy socket / live QR. Wait for actual exit.
     const stalled = [CONNECTION_STATES.STARTING, CONNECTION_STATES.CONNECTING, CONNECTION_STATES.QR_REQUIRED].includes(lastStatus.state)
       && !lastStatus.qrAvailable && Date.now() - stateSince >= 90_000;
-    if (retry && child && !lastStatus.ready && (stalled || [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state))) {
+    if (automatic && !recoveryEligible() && child) return getStatus();
+    if (retry && child && ((automatic && recoveryEligible()) || (!automatic && !lastStatus.ready && (stalled || [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state))))) {
       await stop();
       if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });
     }
@@ -326,6 +342,7 @@ function createV7WorkerProvider({
   }
 
   async function stop() {
+    intentionalStop=true;
     outboundObservationWorker.stop();
     if (!child) {
       lastStatus = {
@@ -376,8 +393,11 @@ function createV7WorkerProvider({
 
   function getStatus() {
     const outboundObs = outboundObservationWorker.getStatus();
+    const heartbeatLost=Boolean(child)&&!intentionalStop&&Date.now()-lastHeartbeat>=60_000;
     return {
       ...lastStatus,
+      ...(heartbeatLost && lastStatus.state==='READY'?{state:'ERROR',ready:false,lastErrorCode:'WORKER_HEARTBEAT_STALE'}:{}),
+      recoveryEligible: recoveryEligible(),
       authDir,
       runtimeEngine: 'BAILEYS_V7',
       incidentMonitor: child && child.connected ? (lastStatus.incidentMonitor ?? null) : null,
@@ -418,7 +438,7 @@ function createV7WorkerProvider({
   }
 
   async function send(phone, message, { idempotencyKey } = {}) {
-    const state = lastStatus.state;
+    const state = getStatus().state;
     if (state === CONNECTION_STATES.LOGGED_OUT) {
       return {
         success: false,

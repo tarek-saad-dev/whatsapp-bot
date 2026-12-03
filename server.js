@@ -10,6 +10,15 @@ const {
   startManagedAccountRecovery,
   getWhatsAppAccountManager,
 } = require('./services/drvowa');
+const {createManagedConnectionSupervisor}=require('./services/drvowa/managedConnectionSupervisor');
+const {isMultiAccountEnabled}=require('./services/drvowa/s2sAuth');
+let connectionSupervisor=null;
+function runManagedRecovery(){
+    if(!isMultiAccountEnabled()||connectionSupervisor)return;
+    const manager=getWhatsAppAccountManager();
+    connectionSupervisor=createManagedConnectionSupervisor({manager,registry:manager.registry});
+    void startManagedAccountRecovery().finally(()=>connectionSupervisor?.start());
+}
 
 const app = express();
 
@@ -21,6 +30,7 @@ function registerManagedShutdownHooks() {
 
   const shutdown = async (signal) => {
     console.log(`[drvowa] shutdown ${signal} — stopping managed sockets`);
+    connectionSupervisor?.stop(); connectionSupervisor=null;
     try {
       await getWhatsAppAccountManager().stopAll();
     } catch (_) {
@@ -189,22 +199,14 @@ async function startServer() {
     try {
         const server = await listen();
         // Recover managed accounts after HTTP is ready; never block legacy startup.
-        setImmediate(() => {
-            startManagedAccountRecovery().catch((err) => {
-                console.error('[drvowa-recovery] unexpected_failure', {
-                    code: err && err.code ? err.code : 'RECOVERY_FAILED',
-                });
-            });
-        });
+        setImmediate(runManagedRecovery);
         return server;
     } catch (err) {
         if (err.code === 'EADDRINUSE') {
             console.warn(`Port ${getPort()} still in use. Retrying cleanup...`);
             freePort(getPort());
             const server = await listen();
-            setImmediate(() => {
-                startManagedAccountRecovery().catch(() => {});
-            });
+            setImmediate(runManagedRecovery);
             return server;
         }
 

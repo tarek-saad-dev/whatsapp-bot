@@ -28,3 +28,14 @@ describe('V7 QR cache lifecycle',()=>{
   } finally {await p.stop();fs.rmSync(dir,{recursive:true,force:true});}
  });
 });
+
+describe('V7 worker failure classification',()=>{
+ it('unexpected exit becomes recoverable ERROR, not misleading STOPPED or READY',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'v7-exit-test-'));
+  const child=new EventEmitter();child.connected=true;
+  child.send=vi.fn(msg=>{if(msg.type==='getStatus')queueMicrotask(()=>child.emit('message',{type:'reply',requestId:msg.requestId,ok:true,status:{state:'READY',ready:true,qrAvailable:false}}));});
+  const p=createV7WorkerProvider({accountKey:'wa_exit_test',authBaseDir:dir,forkFn:()=>child,logger:{info(){},warn(){},error(){}}});
+  try{await p.start();expect(p.getStatus().ready).toBe(true);child.connected=false;child.emit('exit',1,null);expect(p.getStatus()).toMatchObject({state:'ERROR',ready:false,qrAvailable:false,lastErrorCode:'WORKER_EXIT',recoveryEligible:true});}
+  finally{await p.stop();fs.rmSync(dir,{recursive:true,force:true});}
+ });
+});

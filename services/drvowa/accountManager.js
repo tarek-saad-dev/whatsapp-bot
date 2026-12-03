@@ -49,6 +49,7 @@ function createWhatsAppAccountManager({
   const accounts = new Map();
   // Coalesce concurrent start requests for the same account.
   const starts = new Map();
+  const recovering = new Set();
   const unlinks = new Map();
   const stops = new Map();
   function unlinkBusy() { return Object.assign(new Error('Account unlink is in progress'), {code:'ACCOUNT_UNLINK_BUSY',status:409}); }
@@ -214,9 +215,39 @@ function createWhatsAppAccountManager({
     return { ...started, runtimeEngine: engine };
   }
 
+  // Supervisor only: recover an explicitly RUNNING account; no rePair, no
+  // auth reset, no engine switch, no action while user or send owns lifecycle.
+  async function recoverConnection(accountKey) {
+    const key=requireValidKey(accountKey);
+    if(!enabled() || registry.getDesiredState?.(key)!==DESIRED_RUNNING ||
+       starts.has(key)||stops.has(key)||unlinks.has(key)) return false;
+    const entry=accounts.get(key);
+    if(entry) {
+      const status=entry.provider.getStatus();
+      if(status.recoveryEligible!==true || status.state===CONNECTION_STATES.LOGGED_OUT || status.qrAvailable) return false;
+      const stats=entry.queue.getStats?.();
+      if(stats?.active||stats?.queued) return false;
+    }
+    const engine=entry?.runtimeEngine||registry.getRuntimeEngine?.(key)||RUNTIME_ENGINE_V6;
+    const attempt=Promise.resolve().then(async()=>{
+      if(registry.getDesiredState?.(key)!==DESIRED_RUNNING) return false;
+      const target=entry||getOrCreate(key,engine);
+      if(target.provider.getStatus().state===CONNECTION_STATES.LOGGED_OUT) {
+        markLoggedOutStopped(key);return false;
+      }
+      const result=await target.provider.start({retry:true,automatic:true});
+      if(result.state===CONNECTION_STATES.LOGGED_OUT) markLoggedOutStopped(key);
+      return true;
+    });
+    starts.set(key,attempt);
+    recovering.add(key);
+    try{return await attempt;}finally{recovering.delete(key);if(starts.get(key)===attempt)starts.delete(key);}
+  }
+
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
     if (unlinks.has(key) || stops.has(key)) throw unlinkBusy();
+    if (recovering.has(key)) throw Object.assign(new Error('Automatic connection recovery in progress'),{code:'ACCOUNT_RECOVERY_BUSY',status:409});
     if (starts.has(key)) return starts.get(key);
     const attempt = startOnce(key, options);
     starts.set(key, attempt);
@@ -362,7 +393,7 @@ function createWhatsAppAccountManager({
       };
     }
 
-    if (unlinks.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
+    if (unlinks.has(key)||stops.has(key)||recovering.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
     const current = entry.provider.getStatus();
     if (current.state === CONNECTION_STATES.LOGGED_OUT) {
       markLoggedOutStopped(key);
@@ -398,7 +429,7 @@ function createWhatsAppAccountManager({
     }
 
     try {
-      return await entry.queue.enqueue(() => unlinks.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
+      return await entry.queue.enqueue(() => unlinks.has(key) || stops.has(key) || recovering.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
     } catch (err) {
       if (err && err.code === 'QUEUE_FULL') {
         return {
@@ -442,6 +473,7 @@ function createWhatsAppAccountManager({
 
   return {
     start,
+    recoverConnection,
     stop,
     unlink,
     status,

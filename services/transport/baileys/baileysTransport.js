@@ -95,6 +95,9 @@ function createBaileysTransport({
     let stopping = false;
     let listening = false;
     let reconnectTimer = null;
+    let reconnectOpening=false;
+    let recoveryBlocked=false;
+    const terminalCodes=new Set([401,403,411,440,500]);
     let connectGeneration = 0;
     let messagesUpsertListenersTotal = 0;
     let messagesUpdateListenersTotal = 0;
@@ -261,6 +264,8 @@ function createBaileysTransport({
             loggedOut,
             lastDisconnectCode,
             reconnectAttempts,
+            reconnectPending:Boolean(reconnectTimer)||reconnectOpening,
+            recoveryBlocked,
             lastConnectedAt,
             lastDisconnectAt,
             lidMappings: lidCache.size(),
@@ -929,18 +934,21 @@ function createBaileysTransport({
 
     async function connect() {
         stopping = false;
+        recoveryBlocked=false;
         clearReconnectTimer();
+        const generation=++connectGeneration;
         await teardownSocket();
         // QR payloads belong to one socket generation only. Never serve an
         // expired code from a disconnected/replaced socket.
         lastQr = null;
         qrRequired = false;
 
-        const generation = ++connectGeneration;
+        if(stopping||generation!==connectGeneration)return;
         const { state, saveCreds } = await useAuthState(authDir);
         saveCredsFn = saveCreds;
         authLoaded = Boolean(state && state.creds);
         const { version } = await fetchVersion();
+        if(stopping||generation!==connectGeneration)return;
 
         const socket = makeSocket({
             version,
@@ -1045,6 +1053,7 @@ function createBaileysTransport({
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut
                     || statusCode === 401;
                 lastDisconnectCode = statusCode != null ? statusCode : null;
+                recoveryBlocked=terminalCodes.has(statusCode);
                 lastError = (err && err.message) || `connection_closed:${statusCode}`;
                 logger.warn('[baileys] connection_closed', {
                     statusCode,
@@ -1065,18 +1074,7 @@ function createBaileysTransport({
                     }
                 }
 
-                if (!stopping && !isLoggedOut && sock === socket) {
-                    reconnectAttempts += 1;
-                    const delay = Math.min(30_000, 1000 * reconnectAttempts);
-                    clearReconnectTimer();
-                    reconnectTimer = setTimeout(() => {
-                        reconnectTimer = null;
-                        connect().catch((connectErr) => {
-                            lastError = connectErr.message || String(connectErr);
-                            logger.error('[baileys] reconnect_failed', { error: lastError });
-                        });
-                    }, delay);
-                }
+                if (!stopping && !isLoggedOut && !recoveryBlocked && sock === socket) scheduleReconnect();
             }
         });
 
@@ -1121,6 +1119,20 @@ function createBaileysTransport({
         return socket;
     }
 
+    function scheduleReconnect() {
+        if(stopping||loggedOut||recoveryBlocked||reconnectTimer)return;
+        reconnectAttempts++;
+        const delay=Math.min(300_000,1000*2**Math.min(reconnectAttempts-1,9));
+        reconnectTimer=setTimeout(async()=>{
+            reconnectTimer=null;
+            if(stopping||loggedOut||recoveryBlocked)return;
+            reconnectOpening=true;
+            try{await connect();}catch(err){lastError=err?.code||'RECONNECT_FAILED';logger.warn('[baileys] reconnect_failed',{code:lastError});scheduleReconnect();}
+            finally{reconnectOpening=false;}
+        },delay);
+        reconnectTimer.unref?.();
+    }
+
     async function start() {
         listening = true;
         if (!loggedOut) {
@@ -1139,6 +1151,7 @@ function createBaileysTransport({
 
     async function stop() {
         stopping = true;
+        connectGeneration++;
         listening = false;
         ready = false;
         qrRequired = false;
