@@ -12,7 +12,7 @@ test('only known transient disconnects schedule bounded backoff', () => {
   assert.equal(p.closed(408).action, 'RETRY_EXHAUSTED');
 });
 test('unknown and terminal codes never trigger another socket', () => {
-  for (const code of [undefined, null, 403, 411, 440, 500, 999]) {
+  for (const code of [undefined, null, 403, 411, 440, 999]) {
     const p = createReconnectPolicy();
     assert.equal(p.closed(code).action, 'OPERATOR_REVIEW');
     assert.equal(p.snapshot().attempts, 0);
@@ -31,4 +31,12 @@ test('brief opens do not reset retry budget; stable open does', () => {
   assert.equal(p.closed(408).delayMs, 1000);
   p.startFailed(); assert.equal(p.snapshot().action, 'OPERATOR_REVIEW');
   p.stopped(); assert.equal(p.snapshot().action, 'STOPPED');
+});
+
+test('500 receives one non-destructive delayed retry per stable connection period, then stops',()=>{
+ let now=0; const p=createReconnectPolicy({now:()=>now});
+ assert.deepEqual(p.closed(500),{action:'RETRY_SCHEDULED',delayMs:30000});
+ p.opened(); now=1000; assert.equal(p.closed(500).action,'OPERATOR_REVIEW');
+ p.opened(); now=61000; assert.deepEqual(p.closed(500),{action:'RETRY_SCHEDULED',delayMs:30000});
+ assert.equal(p.closed(401).action,'LOGGED_OUT');
 });
