@@ -122,8 +122,8 @@ let sendChain = Promise.resolve();
 
 function emitStatus() {
   const status = getStatus();
-  if (typeof process.send === 'function') {
-    process.send({ type: 'status', status });
+  if (typeof process.send === 'function' && process.connected) {
+    process.send({ type: 'status', status },()=>{});
   }
 }
 
@@ -625,6 +625,7 @@ async function startSocket() {
   const { state, saveCreds: save } = await useMultiFileAuthState(AUTH_DIR);
   saveCreds = save;
 
+  if(stopping)return;
   let version;
   try {
     const fetched = await fetchLatestBaileysVersion();
@@ -634,6 +635,7 @@ async function startSocket() {
   }
 
   await historyPrivacy.get({ force: true });
+  if(stopping)return;
   sock = makeWASocket({
     version,
     auth: {
@@ -668,6 +670,7 @@ async function startSocket() {
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       reconnectPolicy.opened();
       snapshot.lastErrorCode = null;
+      snapshot.lastDisconnectCode = null;
       snapshot.qr = null;
       snapshot.qrAvailable = false;
       snapshot.lastConnectedAt = new Date().toISOString();
@@ -680,6 +683,7 @@ async function startSocket() {
         : lastDisconnect?.error?.output?.statusCode;
       closed = true;
       const decision = reconnectPolicy.closed(statusCode);
+      console.warn('[v7-worker] connection_closed',JSON.stringify({code:statusCode||null,action:decision.action}));
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       snapshot.ready = false;
       snapshot.qrAvailable = false;
@@ -865,6 +869,8 @@ async function shutdown() {
   process.exit(0);
 }
 
+// An orphan worker must never keep a second socket after supervisor death.
+process.once('disconnect',()=>{void shutdown();});
 process.on('message', async (msg) => {
   if (!msg || typeof msg !== 'object') return;
   const { type, requestId } = msg;

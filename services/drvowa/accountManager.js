@@ -214,6 +214,34 @@ function createWhatsAppAccountManager({
     return { ...started, runtimeEngine: engine };
   }
 
+  // Supervisor only: recover an explicitly RUNNING account; no rePair, no
+  // auth reset, no engine switch, no action while user or send owns lifecycle.
+  async function recoverConnection(accountKey) {
+    const key=requireValidKey(accountKey);
+    if(!enabled() || registry.getDesiredState?.(key)!==DESIRED_RUNNING ||
+       starts.has(key)||stops.has(key)||unlinks.has(key)) return false;
+    const entry=accounts.get(key);
+    if(entry) {
+      const status=entry.provider.getStatus();
+      if(status.recoveryEligible!==true || status.state===CONNECTION_STATES.LOGGED_OUT || status.qrAvailable) return false;
+      const stats=entry.queue.getStats?.();
+      if(stats?.active||stats?.queued) return false;
+    }
+    const engine=entry?.runtimeEngine||registry.getRuntimeEngine?.(key)||RUNTIME_ENGINE_V6;
+    const attempt=Promise.resolve().then(async()=>{
+      if(registry.getDesiredState?.(key)!==DESIRED_RUNNING) return false;
+      const target=entry||getOrCreate(key,engine);
+      if(target.provider.getStatus().state===CONNECTION_STATES.LOGGED_OUT) {
+        markLoggedOutStopped(key);return false;
+      }
+      const result=await target.provider.start({retry:true,automatic:true});
+      if(result.state===CONNECTION_STATES.LOGGED_OUT) markLoggedOutStopped(key);
+      return true;
+    });
+    starts.set(key,attempt);
+    try{return await attempt;}finally{if(starts.get(key)===attempt)starts.delete(key);}
+  }
+
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
     if (unlinks.has(key) || stops.has(key)) throw unlinkBusy();
@@ -442,6 +470,7 @@ function createWhatsAppAccountManager({
 
   return {
     start,
+    recoverConnection,
     stop,
     unlink,
     status,

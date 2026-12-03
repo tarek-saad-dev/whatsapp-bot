@@ -320,6 +320,7 @@ function createBaileysProvider({
         || delivery.lastErrorCode
         || null,
       reconnectAttempts: transportStatus.reconnectAttempts || 0,
+      recoveryEligible: !transportStatus.recoveryBlocked && !transportStatus.reconnectPending && state===CONNECTION_STATES.ERROR && lastErrorCode==='START_FAILED',
       authDir,
       labelSync: {
         ...labelDelivery.getStatus(),

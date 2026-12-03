@@ -36,7 +36,7 @@ jobs:
           node --check packages/baileys-v7-worker/src/dto.js
           node --check packages/baileys-v7-worker/src/mirrorSync.js
       - name: Verify v6 group and status regression
-        run: npx vitest run tests/unit/baileysTransport.test.js tests/unit/drvowaInboundDelivery.test.js
+        run: npx vitest run tests/unit/baileysTransport.test.js tests/unit/drvowaInboundDelivery.test.js tests/unit/managed-connection-supervisor.test.js tests/unit/account-reconnect.test.js tests/unit/v7-qr-lifecycle.test.js
       - name: Verify v7 group and status regression
         run: npm --prefix packages/baileys-v7-worker test
 
