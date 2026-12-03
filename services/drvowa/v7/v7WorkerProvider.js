@@ -287,7 +287,7 @@ function createV7WorkerProvider({
     if(intentionalStop || lastStatus.state==='LOGGED_OUT' || lastStatus.qrAvailable) return false;
     if([401,403,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY')return false;
     if(lastStatus.socketRecovery?.action==='OPERATOR_REVIEW' && lastStatus.lastErrorCode!=='RECONNECT_FAILED')return false;
-    if(!child)return lastStatus.lastErrorCode==='WORKER_EXIT'||lastStatus.lastErrorCode==='START_FAILED';
+    if(!child)return ['WORKER_EXIT','START_FAILED','EAGAIN','ENOMEM'].includes(lastStatus.lastErrorCode);
     if(Date.now()-lastHeartbeat>=60_000)return true;
     if(lastStatus.ready)return false;
     if(lastStatus.socketRecovery?.action==='RETRY_EXHAUSTED'||['RECONNECT_FAILED','IPC_TIMEOUT','IPC_UNAVAILABLE','START_FAILED'].includes(lastStatus.lastErrorCode))return true;
@@ -299,6 +299,7 @@ function createV7WorkerProvider({
     // credentials or cycle a healthy socket / live QR. Wait for actual exit.
     const stalled = [CONNECTION_STATES.STARTING, CONNECTION_STATES.CONNECTING, CONNECTION_STATES.QR_REQUIRED].includes(lastStatus.state)
       && !lastStatus.qrAvailable && Date.now() - stateSince >= 90_000;
+    if (automatic && !recoveryEligible() && child) return getStatus();
     if (retry && child && ((automatic && recoveryEligible()) || (!automatic && !lastStatus.ready && (stalled || [CONNECTION_STATES.ERROR, CONNECTION_STATES.DISCONNECTED].includes(lastStatus.state))))) {
       await stop();
       if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'), { code: 'WORKER_STOP_PENDING', status: 409 });

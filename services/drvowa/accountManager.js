@@ -49,6 +49,7 @@ function createWhatsAppAccountManager({
   const accounts = new Map();
   // Coalesce concurrent start requests for the same account.
   const starts = new Map();
+  const recovering = new Set();
   const unlinks = new Map();
   const stops = new Map();
   function unlinkBusy() { return Object.assign(new Error('Account unlink is in progress'), {code:'ACCOUNT_UNLINK_BUSY',status:409}); }
@@ -239,12 +240,14 @@ function createWhatsAppAccountManager({
       return true;
     });
     starts.set(key,attempt);
-    try{return await attempt;}finally{if(starts.get(key)===attempt)starts.delete(key);}
+    recovering.add(key);
+    try{return await attempt;}finally{recovering.delete(key);if(starts.get(key)===attempt)starts.delete(key);}
   }
 
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
     if (unlinks.has(key) || stops.has(key)) throw unlinkBusy();
+    if (recovering.has(key)) throw Object.assign(new Error('Automatic connection recovery in progress'),{code:'ACCOUNT_RECOVERY_BUSY',status:409});
     if (starts.has(key)) return starts.get(key);
     const attempt = startOnce(key, options);
     starts.set(key, attempt);
@@ -390,7 +393,7 @@ function createWhatsAppAccountManager({
       };
     }
 
-    if (unlinks.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
+    if (unlinks.has(key)||stops.has(key)||recovering.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
     const current = entry.provider.getStatus();
     if (current.state === CONNECTION_STATES.LOGGED_OUT) {
       markLoggedOutStopped(key);
@@ -426,7 +429,7 @@ function createWhatsAppAccountManager({
     }
 
     try {
-      return await entry.queue.enqueue(() => unlinks.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
+      return await entry.queue.enqueue(() => unlinks.has(key) || stops.has(key) || recovering.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
     } catch (err) {
       if (err && err.code === 'QUEUE_FULL') {
         return {

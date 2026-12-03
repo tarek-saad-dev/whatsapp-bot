@@ -963,10 +963,11 @@ async function main() {
   incidentTimer.unref();
   await startSocket();
 
-  process.on('SIGINT', () => { shutdown(); });
-  process.on('SIGTERM', () => { shutdown(); });
+  // Signal listeners are installed before asynchronous startup below.
 }
 
+process.once('SIGINT',()=>{void shutdown();});
+process.once('SIGTERM',()=>{void shutdown();});
 main().catch((err) => {
   // eslint-disable-next-line no-console
   console.error('[v7-worker] fatal', String(err?.message || err).slice(0, 200));

@@ -11,9 +11,9 @@ function createManagedConnectionSupervisor({manager,registry,logger=console,now=
    const active=new Set(entries.map(e=>e.accountKey));
    for(const key of retry.keys())if(!active.has(key))retry.delete(key);
    if(!entries.length)return;
-   let attempted=0;
+   let attempted=0,visited=0;
    for(let i=0;i<entries.length&&attempted<maxPerTick&&!stopped;i++){
-    const index=(cursor+i)%entries.length;const key=entries[index].accountKey;
+    visited++;const index=(cursor+i)%entries.length;const key=entries[index].accountKey;
     const status=manager.status(key);
     if(status.ready){retry.delete(key);continue;}
     if(status.qrAvailable||status.state==='LOGGED_OUT')continue;
@@ -26,7 +26,7 @@ function createManagedConnectionSupervisor({manager,registry,logger=console,now=
     try{const recovered=await manager.recoverConnection(key);if(recovered)logger.info('[drvowa-supervisor] recovery_attempt',{accountKey:key,attempt:count});}
     catch(err){logger.warn('[drvowa-supervisor] recovery_failed',{accountKey:key,code:err?.code||'RECOVERY_FAILED'});}
    }
-   cursor=(cursor+Math.max(1,attempted))%entries.length;
+   cursor=(cursor+Math.max(1,visited))%entries.length;
   }catch(err){logger.warn('[drvowa-supervisor] scan_failed',{code:err?.code||'SCAN_FAILED'});}
   finally{busy=false;}
  }
