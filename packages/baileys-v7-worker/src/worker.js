@@ -33,7 +33,7 @@ import { createCryptoHealth } from './cryptoHealth.js';
 import { createRetryStore } from './retryStore.js';
 import { createPendingRetryBridge } from './pendingRetryBridge.js';
 import { createDeliveryEvidence } from './deliveryEvidence.js';
-import { resolveOutboundPhone, verifiedOutboundKey } from './outboundIdentity.js';
+import { resolveOutboundRoute, verifiedOutboundKey } from './outboundIdentity.js';
 import { createPeerCryptoHealth } from './peerCryptoHealth.js';
 import { createReconnectPolicy } from './reconnectPolicy.js';
 import { createIncidentMonitor } from './incidentMonitor.js';
@@ -762,17 +762,6 @@ async function handleSend({ phone, message, idempotencyKey }) {
       httpStatus: 409,
     };
   }
-  const digits = await resolveOutboundPhone(phone, lid=>sock?.signalRepository?.lidMapping?.getPNForLID?.(lid));
-  if (!digits || !/^[1-9][0-9]{7,14}$/.test(digits)) {
-    return {
-      success: false,
-      status: 'failed',
-      error: 'Destination phone identity is not verified',
-      code: 'DESTINATION_UNAVAILABLE',
-      sendAttempted: false,
-      httpStatus: 400,
-    };
-  }
   const text = String(message || '').trim();
   if (!text) {
     return {
@@ -785,42 +774,51 @@ async function handleSend({ phone, message, idempotencyKey }) {
   }
 
   return enqueueSend(async () => {
+    // Resolve identity in the send queue using the SAME live socket that
+    // will encrypt and dispatch the message. No cross-reconnect identity use.
+    const sendingSocket = sock;
+    const sendingConnectedAt = snapshot.lastConnectedAt;
+    const stillCurrent=()=>Boolean(sendingSocket && sock===sendingSocket && snapshot.ready && !stopping && snapshot.lastConnectedAt===sendingConnectedAt);
+    const notReady=()=>({success:false,status:'failed',code:'NOT_READY',error:'Account is not READY',httpStatus:409,sendAttempted:false});
+    if(!stillCurrent())return notReady();
+    const route=await resolveOutboundRoute(phone,sendingSocket.signalRepository?.lidMapping);
+    if(!stillCurrent())return notReady();
+    if(!route)return {success:false,status:'failed',code:'DESTINATION_UNAVAILABLE',error:'Destination identity is not verified',httpStatus:400,sendAttempted:false};
+    const {phone:digits,pn,jid}=route;
     // The queued send may have waited while owner changed privacy settings.
     // Re-fetch immediately before dispatch; no cached policy authorizes sending.
     await historyPrivacy.get({ force: true });
+    if(!stillCurrent())return notReady();
     if (!historyPrivacy.outboundAllowed(digits,idempotencyKey,text)) {
-      return { success: false, status: 'failed', error: 'Privacy policy blocks destination or is unavailable', code: 'PRIVATE_CONTACT_OR_POLICY_UNAVAILABLE', httpStatus: 403 };
+      return { success: false, status: 'failed', error: 'Privacy policy blocks destination or is unavailable', code: 'PRIVATE_CONTACT_OR_POLICY_UNAVAILABLE', httpStatus: 403, sendAttempted:false };
     }
-    const jid = `${digits}@s.whatsapp.net`;
-    const sendingSocket = sock;
-    const sendingConnectedAt = snapshot.lastConnectedAt;
-    // Check again after waiting in the send queue; no send on a stopped socket.
-    if (!sendingSocket || stopping || !snapshot.ready) {
-      return { success: false, status: 'failed', code: 'NOT_READY', error: 'Account is not READY', httpStatus: 409 };
-    }
+    // Do not retry on another address if dispatch has an ambiguous result.
+    if(!stillCurrent())return notReady();
     const messageId = generateMessageIDV2(sendingSocket.user?.id);
     const startedAt = Date.now();
     const senderDigits = ownAccountDigits();
-    const release = pendingRetry.reserve({ id: messageId, remoteJid: jid, fromMe: true });
-    // Register before the async send; a receipt can arrive before sendMessage resolves.
-    deliveryEvidence.recordSent({id:messageId,remoteJid:jid,fromMe:true},jid);
-    let result;
+    const expectedKey={id:messageId,remoteJid:jid,remoteJidAlt:pn,fromMe:true};
+    const release = pendingRetry.reserve(expectedKey);
+    // Register both verified aliases before asynchronous dispatch.
+    deliveryEvidence.recordSent(expectedKey,pn);
+    let result,acceptedKey;
     try {
       result = await sendingSocket.sendMessage(jid, { text }, { messageId });
-      if (result?.key?.id && result?.message) retryStore.put(result.key, result.message, jid);
+      acceptedKey=verifiedOutboundKey(result?.key,messageId,digits,jid);
+      // Retry content is only released for the verified dispatch identity.
+      if(acceptedKey && result?.message && stillCurrent())retryStore.put(expectedKey,result.message,pn);
     } finally {
       release();
     }
-    const acceptedKey = verifiedOutboundKey(result?.key, messageId, digits);
     if (acceptedKey && sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) {
-      deliveryEvidence.recordSent(acceptedKey, jid);
+      deliveryEvidence.recordSent(expectedKey, pn);
       emitStatus();
     }
     const providerMessageId = acceptedKey ? String(acceptedKey.id) : null;
     // Capture accepted campaign sends even when WhatsApp emits no own echo.
     // Never convert a successful send into a failed/ambiguous send on capture error.
     try {
-      const event = confirmedCampaignMirror({ result, expectedId: messageId, phone: digits, text, idempotencyKey, ownDigits: senderDigits, startedAt });
+      const event = acceptedKey ? confirmedCampaignMirror({ result, expectedId: messageId, phone: digits, text, idempotencyKey, ownDigits: senderDigits, startedAt }) : null;
       if (event && sock === sendingSocket && snapshot.ready && snapshot.lastConnectedAt === sendingConnectedAt) mirrorQueue(event);
     } catch {
       mirrorErrors++;
@@ -832,6 +830,7 @@ async function handleSend({ phone, message, idempotencyKey }) {
       resultType: result == null ? 'null' : typeof result,
       keys: result && typeof result === 'object' ? Object.keys(result).slice(0, 8) : [],
       hasKeyId: Boolean(providerMessageId),
+      route: jid.endsWith('@lid')?'LID':'PN',
     }));
     return {
       success: Boolean(providerMessageId),

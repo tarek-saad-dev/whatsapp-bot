@@ -10,7 +10,7 @@ export function createPendingRetryBridge(store, { waitMs = 750, maxPending = 8, 
   function reserve(key) {
     const target = address(key?.remoteJid), id = String(key?.id || '');
     if (!target || !id || key?.fromMe !== true || pending.has(id) || pending.size >= maxPending) return () => {};
-    const entry = { target, waiters: new Set() };
+    const entry = { targets:new Set([target,address(key.remoteJidAlt)].filter(Boolean)), waiters: new Set() };
     pending.set(id, entry);
     return () => {
       if (pending.get(id) !== entry) return;
@@ -20,7 +20,7 @@ export function createPendingRetryBridge(store, { waitMs = 750, maxPending = 8, 
   }
   async function getMessage(key) {
     const entry = pending.get(String(key?.id || ''));
-    if (key?.fromMe !== true || !entry || entry.target !== address(key.remoteJid) || entry.waiters.size >= maxWaiters) {
+    if (key?.fromMe !== true || !entry || !entry.targets.has(address(key.remoteJid)) || entry.waiters.size >= maxWaiters) {
       return store.getMessage(key);
     }
     waited++;
