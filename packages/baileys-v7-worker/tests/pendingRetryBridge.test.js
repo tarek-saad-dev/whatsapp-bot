@@ -35,3 +35,12 @@ test('different accounts and unknown aliases never wait for another recipient', 
   assert.equal(await b.getMessage(key), undefined);
   assert.equal(a.stats().waited, 0); done();
 });
+
+test('in-flight retry can wait for a verified PN/LID alias but never another peer',async()=>{
+ const pn='201000000001@s.whatsapp.net',lid='12345678901234@lid',key={id:'alias-test',fromMe:true,remoteJid:lid,remoteJidAlt:pn};
+ const store=createRetryStore();const bridge=createPendingRetryBridge(store);const release=bridge.reserve(key);
+ const waiting=bridge.getMessage({...key,remoteJid:pn});
+ assert.equal(await bridge.getMessage({...key,remoteJid:'201000000002@s.whatsapp.net'}),undefined);
+ store.put(key,{conversation:'test'},pn);release();
+ assert.deepEqual(await waiting,{conversation:'test'});
+});
