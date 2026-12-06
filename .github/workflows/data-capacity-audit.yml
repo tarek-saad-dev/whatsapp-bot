@@ -23,11 +23,14 @@ jobs:
           set -euo pipefail
           df -h /home/drvowa | tail -1
           free -m | awk '/^Mem:/{print "RAM_TOTAL_MB=" $2, "RAM_AVAILABLE_MB=" $7}'
+          systemctl list-timers --all --no-legend --no-pager | awk '/[Bb]ackup|[Rr]estore|[Mm]ssql|[Rr]estic|[Bb]org/ {count++} END {print "BACKUP_LIKE_TIMERS=" count+0}'
           cd /home/drvowa/app
           node --env-file=.env.production.local --input-type=module <<'AUDIT'
           import sql from "mssql";
           import {execFileSync} from "node:child_process";
           import {isAbsolute} from "node:path";
+          import {statSync} from "node:fs";
+          import {hostname} from "node:os";
           let pool;
           const flag=k=>process.env[k]==="true";
           const bool=(v,d)=>v==null?d:["true","1","yes"].includes(v.toLowerCase());
@@ -37,13 +40,29 @@ jobs:
           try{
             pool=await new sql.ConnectionPool({server:process.env.DB_SERVER,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,options:{encrypt:bool(process.env.DB_ENCRYPT,true),trustServerCertificate:bool(process.env.DB_TRUST_SERVER_CERTIFICATE,false)},connectionTimeout:10000,requestTimeout:10000}).connect();
             const read=async(label,statement)=>{try{const r=await pool.request().query("SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000; "+statement);console.log(label+"="+JSON.stringify(r.recordset));}catch{console.log(label+"_UNAVAILABLE");}};
-            await read("DB_FILES","SELECT type_desc AS kind,CAST(SUM(CONVERT(bigint,size))*8.0/1024 AS decimal(18,1)) AS allocatedMB FROM sys.database_files GROUP BY type_desc");
-            await read("DB_CONFIG","SELECT recovery_model_desc AS recoveryModel,CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS edition FROM sys.databases WHERE database_id=DB_ID()");
-            await read("TABLE_SIZES","SELECT TOP(25) t.name AS tableName,SUM(CASE WHEN p.index_id IN(0,1) THEN p.row_count ELSE 0 END) AS rows,CAST(SUM(p.reserved_page_count)*8.0/1024 AS decimal(18,2)) AS reservedMB FROM sys.dm_db_partition_stats p JOIN sys.tables t ON t.object_id=p.object_id GROUP BY t.name ORDER BY SUM(p.reserved_page_count) DESC");
-            await read("COUNTS","SELECT (SELECT COUNT_BIG(*) FROM dbo.TblBusiness) AS businesses,(SELECT COUNT_BIG(*) FROM dbo.TblChannelConnection WHERE Channel=N'WHATSAPP') AS whatsappChannels,(SELECT COUNT_BIG(*) FROM dbo.TblUser) AS users");
-            await read("RETENTION_GROUPS","SELECT RetentionDays AS days,CASE WHEN AutomaticEnabledAtUtc IS NULL THEN 0 ELSE 1 END AS automatic,COUNT_BIG(*) AS businesses,MAX(CleanupAttemptAtUtc) AS lastAttemptUtc FROM dbo.TblWhatsAppRetentionPreference GROUP BY RetentionDays,CASE WHEN AutomaticEnabledAtUtc IS NULL THEN 0 ELSE 1 END");
-            await read("MESSAGE_INVENTORY","SELECT COUNT_BIG(*) AS rows,COUNT_BIG(CASE WHEN PrivacyPurgedAtUtc IS NOT NULL THEN 1 END) AS purged,COUNT_BIG(CASE WHEN IsHistorical=1 THEN 1 END) AS historical,COUNT_BIG(CASE WHEN MediaStorageKey IS NOT NULL THEN 1 END) AS mediaRefs,MIN(CreatedAtUtc) AS oldestStoredUtc,COUNT_BIG(CASE WHEN CreatedAtUtc>=DATEADD(day,-30,SYSUTCDATETIME()) THEN 1 END) AS storedLast30Days,COALESCE(SUM(CONVERT(bigint,DATALENGTH(TextContent))),0) AS textBytes,COALESCE(SUM(CONVERT(bigint,MediaSizeBytes)),0) AS declaredMediaBytes FROM dbo.TblMessage");
-            await read("BACKUP_AGE","SELECT type AS kind,DATEDIFF(hour,MAX(backup_finish_date),GETDATE()) AS ageHours FROM msdb.dbo.backupset WHERE database_name=DB_NAME() AND type IN('D','L') AND is_damaged=0 GROUP BY type");
+            await read("DB_CONFIG","SELECT recovery_model_desc AS recoveryModel,log_reuse_wait_desc AS logReuseWait,CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS edition,TRY_CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) AS major FROM sys.databases WHERE database_id=DB_ID()");
+            await read("DB_FILES","SELECT type_desc AS kind,CAST(SUM(CONVERT(bigint,size))*8.0/1024 AS decimal(18,1)) AS allocatedMiB,CAST(SUM(CONVERT(bigint,FILEPROPERTY(name,'SpaceUsed')))*8.0/1024 AS decimal(18,1)) AS fileUsedMiB FROM sys.database_files GROUP BY type_desc");
+            await read("LOG_USAGE","SELECT CAST(total_log_size_in_bytes/1048576.0 AS decimal(18,2)) totalMiB,CAST(used_log_space_in_bytes/1048576.0 AS decimal(18,2)) usedMiB,used_log_space_in_percent usedPct FROM sys.dm_db_log_space_usage");
+            await read("BACKUP_AGE","SELECT type AS kind,DATEDIFF(minute,MAX(backup_finish_date),GETDATE()) AS ageMinutes FROM msdb.dbo.backupset WHERE database_name=DB_NAME() AND type IN('D','L') AND is_damaged=0 GROUP BY type");
+            try{
+              const dbHost=String(process.env.DB_SERVER||"").toLowerCase();
+              const local=["localhost","127.0.0.1","::1",hostname().toLowerCase()].includes(dbHost);
+              const r=await pool.request().query(`SELECT TOP(1) b.media_set_id,b.has_backup_checksums,b.is_copy_only,b.backup_size
+                 FROM msdb.dbo.backupset b WHERE b.database_name=DB_NAME() AND b.type='D' AND b.is_damaged=0 AND b.backup_finish_date IS NOT NULL ORDER BY b.backup_finish_date DESC`);
+              const b=r.recordset[0];
+              if(!b)console.log("BACKUP_FILE_EVIDENCE=NO_RECORDED_FULL");
+              else{
+                const m=await pool.request().input("mediaId",sql.Int,b.media_set_id).query("SELECT device_type,physical_device_name FROM msdb.dbo.backupmediafamily WHERE media_set_id=@mediaId");
+                let localFiles=0,missingLocalFiles=0,nonLocalOrUnverified=0;
+                for(const f of m.recordset){
+                  if(local&&f.device_type===2&&isAbsolute(f.physical_device_name)){try{const st=statSync(f.physical_device_name);if(st.isFile()&&st.size>0)localFiles++;else missingLocalFiles++;}catch{missingLocalFiles++;}}
+                  else nonLocalOrUnverified++;
+                }
+                console.log("BACKUP_FILE_EVIDENCE="+JSON.stringify({sqlHostConfirmedLocal:local,deviceCount:m.recordset.length,localFiles,missingLocalFiles,nonLocalOrUnverified,checksums:!!b.has_backup_checksums,copyOnly:!!b.is_copy_only,backupMiB:Math.round(Number(b.backup_size)/1048576),integrityVerified:false,offsiteVerified:false}));
+              }
+            }catch{console.log("BACKUP_FILE_EVIDENCE_UNAVAILABLE");}
+            await read("TABLE_ROW_ESTIMATES","SELECT TOP(20) t.name AS tableName,SUM(CONVERT(bigint,p.rows)) AS estimatedRows FROM sys.tables t JOIN sys.partitions p ON p.object_id=t.object_id AND p.index_id IN(0,1) GROUP BY t.name ORDER BY SUM(CONVERT(bigint,p.rows)) DESC");
+
           }catch{console.log("DB_AUDIT_UNAVAILABLE");}finally{if(pool)await pool.close();}
           AUDIT
           REMOTE
