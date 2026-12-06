@@ -29,3 +29,8 @@ test('bounded queue, expiry and failed write preserve prior proof',()=>{
   assert.equal(q.capture({providerMessageId:'new',observedAt:new Date(now).toISOString()}),true);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('unacknowledged receipts cannot block later receipts',()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'drvo-receipt-'));
+ try{const q=createOutboundReceiptSpool(path.join(dir,'receipts.json'));const observedAt=new Date().toISOString();for(let i=0;i<51;i++)q.capture({providerMessageId:String(i),observedAt});const first=q.list(),second=q.list();assert.equal(first.length,50);assert.equal(first.some(r=>r.providerMessageId==='50'),false);assert.equal(second.some(r=>r.providerMessageId==='50'),true);q.acknowledge(['50'],second);assert.equal(q.stats().pending,50);}finally{fs.rmSync(dir,{recursive:true,force:true});}
+});

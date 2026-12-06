@@ -8,7 +8,7 @@ const TTL=7*86400_000, LIMIT=1024, FILE_LIMIT=512*1024;
 export function createOutboundReceiptSpool(file,{now=Date.now,write=writeAtomicFile,maxEntries=LIMIT}={}){
  if(!Number.isInteger(maxEntries)||maxEntries<1||maxEntries>LIMIT)throw Error('RECEIPT_QUEUE_LIMIT');
  let records=new Map();
- let dropped=0;
+ let dropped=0, cursor=0;
  const valid=r=>r&&typeof r.providerMessageId==='string'&&r.providerMessageId.length>0&&r.providerMessageId.length<=256&&typeof r.observedAt==='string'&&Number.isFinite(Date.parse(r.observedAt));
  try{
   if(fs.statSync(file).size>FILE_LIMIT)throw Error('RECEIPT_FILE_OVERSIZED');
@@ -37,7 +37,17 @@ export function createOutboundReceiptSpool(file,{now=Date.now,write=writeAtomicF
   next.set(record.providerMessageId,{providerMessageId:record.providerMessageId,observedAt:record.observedAt});
   persist(next);dropped+=n;return true;
  }
- function list(){sweep();return [...records.values()].slice(0,50).map(r=>({...r}));}
+ function list(){
+  sweep();
+  const rows=[...records.values()];
+  if(!rows.length){cursor=0;return [];}
+  // A receipt may precede canonical message ingest, or refer to an expired/
+  // private message. Never let one missing batch starve later valid receipts.
+  const start=cursor%rows.length,n=Math.min(50,rows.length);
+  const batch=Array.from({length:n},(_,i)=>({...rows[(start+i)%rows.length]}));
+  cursor=(start+n)%rows.length;
+  return batch;
+ }
  function acknowledge(ids,sent){
   // Only delete receipts that were in this particular transmitted batch.
   const allowed=new Set(sent.map(r=>r.providerMessageId)),next=new Map(records);
