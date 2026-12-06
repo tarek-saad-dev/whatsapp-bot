@@ -33,6 +33,7 @@ import { createCryptoHealth } from './cryptoHealth.js';
 import { createRetryStore } from './retryStore.js';
 import { createPendingRetryBridge } from './pendingRetryBridge.js';
 import { createDeliveryEvidence } from './deliveryEvidence.js';
+import { createOutboundReceiptSpool } from './outboundReceiptSpool.js';
 import { resolveOutboundRoute, verifiedOutboundKey } from './outboundIdentity.js';
 import { createPeerCryptoHealth } from './peerCryptoHealth.js';
 import { createReconnectPolicy } from './reconnectPolicy.js';
@@ -80,7 +81,19 @@ let labelEventsSkipped = 0;
 const cryptoHealth = createCryptoHealth();
 const retryStore = createRetryStore();
 const pendingRetry = createPendingRetryBridge(retryStore);
-const deliveryEvidence = createDeliveryEvidence();
+// Off until compatible app schema/endpoint and recoverable backup are verified.
+const DURABLE_RECEIPTS_ENABLED=process.env.DRVO_OUTBOUND_RECEIPTS_ENABLED==='true';
+let outboundReceiptSpool=null;
+if(DURABLE_RECEIPTS_ENABLED){
+ try{outboundReceiptSpool=createOutboundReceiptSpool(path.join(AUTH_DIR,'v7-outbound-receipts.json'));}
+ catch{console.warn('[v7-receipts] spool_unavailable');}
+}
+let outboundReceiptBusy=false;
+const deliveryEvidence = createDeliveryEvidence({onConfirmed:record=>{
+ if(!outboundReceiptSpool)return;
+ try{if(!outboundReceiptSpool.capture(record))console.warn('[v7-receipts] capacity_or_expiration');}
+ catch{console.warn('[v7-receipts] persist_failed');}
+}});
 const peerCryptoHealth = createPeerCryptoHealth();
 const reconnectPolicy = createReconnectPolicy();
 const incidentStore = createIncidentStore(path.join(AUTH_DIR, 'v7-reliability-incidents.json'));
@@ -154,7 +167,7 @@ function getStatus() {
     authDir: AUTH_DIR,
     cryptoHealth: cryptoHealth.snapshot(),
     outboundRetry: { ...retryStore.stats(), early: pendingRetry.stats() },
-    deliveryEvidence: deliveryEvidence.snapshot(),
+    deliveryEvidence: {...deliveryEvidence.snapshot(),durableReceiptQueue:outboundReceiptSpool?.stats()??null,durableReceiptEnabled:DURABLE_RECEIPTS_ENABLED},
     peerCryptoHealth: peerCryptoHealth.snapshot(),
     // The SaaS dashboard must distinguish a stopped delivery timer from an
     // older runtime omitting the liveness field. V6 already reports "running".
@@ -286,6 +299,25 @@ async function flushInboundSpool() {
   } catch (error) {
     console.error('[v7-reliability] delivery_failed', String(error?.code || 'SPOOL_ERROR'));
   } finally { deliveryBusy = false; }
+}
+
+async function flushOutboundReceipts(){
+ if(!outboundReceiptSpool||outboundReceiptBusy||stopping||!S2S_ENABLED||!process.env.DRVOWA_RUNTIME_TOKEN)return;
+ outboundReceiptBusy=true;
+ try{
+  const records=outboundReceiptSpool.list();
+  if(!records.length)return;
+  const base=String(process.env.DRVOWA_SAAS_BASE_URL||'http://127.0.0.1:3100').replace(/[/]+$/,'');
+  const res=await fetch(base+'/api/runtime/whatsapp/outbound-receipts',{
+   method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.DRVOWA_RUNTIME_TOKEN},
+   body:JSON.stringify({accountKey:ACCOUNT_KEY,records}),signal:AbortSignal.timeout(8000),
+  });
+  if(!res.ok){console.warn('[v7-receipts] http',res.status);return;}
+  const body=await res.json();
+  if(!Array.isArray(body?.acceptedIds)||body.acceptedIds.length>50||body.acceptedIds.some(id=>typeof id!=='string'))return;
+  outboundReceiptSpool.acknowledge(body.acceptedIds,records);
+ }catch{console.warn('[v7-receipts] retry_next_tick');}
+ finally{outboundReceiptBusy=false;}
 }
 
 async function reportInboundReceipts() {
@@ -948,9 +980,10 @@ async function main() {
   mediaTimer = setInterval(() => void flushMediaSpool(), 5000);
   void flushMediaSpool();
   void flushMirrorSpool();
-  receiptTimer = setInterval(() => void reportInboundReceipts(), 30_000);
+  receiptTimer = setInterval(() => {void reportInboundReceipts();void flushOutboundReceipts();}, 30_000);
   void flushInboundSpool();
   void reportInboundReceipts();
+  void flushOutboundReceipts();
   setState('STARTING');
   incidentTimer = setInterval(() => {
     if (stopping) return;
