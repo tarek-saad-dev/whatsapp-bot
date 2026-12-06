@@ -1,0 +1,49 @@
+name: Read-only DRVO capacity audit
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'audit/drvo-data-capacity'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Collect aggregate sizes and retention configuration
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new root@187.77.83.120 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          df -h /home/drvowa | tail -1
+          free -m | awk '/^Mem:/{print "RAM_TOTAL_MB=" $2, "RAM_AVAILABLE_MB=" $7}'
+          cd /home/drvowa/app
+          node --env-file=.env.production.local --input-type=module <<'AUDIT'
+          import sql from "mssql";
+          import {execFileSync} from "node:child_process";
+          import {isAbsolute} from "node:path";
+          let pool;
+          const flag=k=>process.env[k]==="true";
+          const bool=(v,d)=>v==null?d:["true","1","yes"].includes(v.toLowerCase());
+          const root=process.env.DRVO_MEDIA_STORAGE_DIR;
+          console.log("RETENTION_CONFIG="+JSON.stringify({enabled:flag("DRVO_PRIVACY_RETENTION_ENABLED"),resetCleanup:flag("DRVO_PRIVACY_RESET_CLEANUP_ENABLED"),mediaConfigured:Boolean(root&&isAbsolute(root))}));
+          if(root&&isAbsolute(root)){try{const size=execFileSync("du",["-sk","--",root],{encoding:"utf8",timeout:10000}).split(/\s+/)[0];console.log("MEDIA_KIB="+Number(size));}catch{console.log("MEDIA_SIZE_UNAVAILABLE");}}
+          try{
+            pool=await new sql.ConnectionPool({server:process.env.DB_SERVER,port:Number(process.env.DB_PORT),database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,options:{encrypt:bool(process.env.DB_ENCRYPT,true),trustServerCertificate:bool(process.env.DB_TRUST_SERVER_CERTIFICATE,false)},connectionTimeout:10000,requestTimeout:10000}).connect();
+            const read=async(label,statement)=>{try{const r=await pool.request().query("SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000; "+statement);console.log(label+"="+JSON.stringify(r.recordset));}catch{console.log(label+"_UNAVAILABLE");}};
+            await read("DB_FILES","SELECT type_desc AS kind,CAST(SUM(CONVERT(bigint,size))*8.0/1024 AS decimal(18,1)) AS allocatedMB FROM sys.database_files GROUP BY type_desc");
+            await read("DB_CONFIG","SELECT recovery_model_desc AS recoveryModel,CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS edition FROM sys.databases WHERE database_id=DB_ID()");
+            await read("TABLE_SIZES","SELECT TOP(25) t.name AS tableName,SUM(CASE WHEN p.index_id IN(0,1) THEN p.row_count ELSE 0 END) AS rows,CAST(SUM(p.reserved_page_count)*8.0/1024 AS decimal(18,2)) AS reservedMB FROM sys.dm_db_partition_stats p JOIN sys.tables t ON t.object_id=p.object_id GROUP BY t.name ORDER BY SUM(p.reserved_page_count) DESC");
+            await read("COUNTS","SELECT (SELECT COUNT_BIG(*) FROM dbo.TblBusiness) AS businesses,(SELECT COUNT_BIG(*) FROM dbo.TblChannelConnection WHERE Channel=N'WHATSAPP') AS whatsappChannels,(SELECT COUNT_BIG(*) FROM dbo.TblUser) AS users");
+            await read("RETENTION_GROUPS","SELECT RetentionDays AS days,CASE WHEN AutomaticEnabledAtUtc IS NULL THEN 0 ELSE 1 END AS automatic,COUNT_BIG(*) AS businesses,MAX(CleanupAttemptAtUtc) AS lastAttemptUtc FROM dbo.TblWhatsAppRetentionPreference GROUP BY RetentionDays,CASE WHEN AutomaticEnabledAtUtc IS NULL THEN 0 ELSE 1 END");
+            await read("MESSAGE_INVENTORY","SELECT COUNT_BIG(*) AS rows,COUNT_BIG(CASE WHEN PrivacyPurgedAtUtc IS NOT NULL THEN 1 END) AS purged,COUNT_BIG(CASE WHEN IsHistorical=1 THEN 1 END) AS historical,COUNT_BIG(CASE WHEN MediaStorageKey IS NOT NULL THEN 1 END) AS mediaRefs,MIN(CreatedAtUtc) AS oldestStoredUtc,COUNT_BIG(CASE WHEN CreatedAtUtc>=DATEADD(day,-30,SYSUTCDATETIME()) THEN 1 END) AS storedLast30Days,COALESCE(SUM(CONVERT(bigint,DATALENGTH(TextContent))),0) AS textBytes,COALESCE(SUM(CONVERT(bigint,MediaSizeBytes)),0) AS declaredMediaBytes FROM dbo.TblMessage");
+            await read("BACKUP_AGE","SELECT type AS kind,DATEDIFF(hour,MAX(backup_finish_date),GETDATE()) AS ageHours FROM msdb.dbo.backupset WHERE database_name=DB_NAME() AND type IN('D','L') AND is_damaged=0 GROUP BY type");
+          }catch{console.log("DB_AUDIT_UNAVAILABLE");}finally{if(pool)await pool.close();}
+          AUDIT
+          REMOTE
