@@ -25,6 +25,8 @@ function createPairingCodeRequester({ getSocket, isPairing, now = Date.now }) {
       if (!available()) throw pairingError('PAIRING_NOT_READY');
       if (typeof code !== 'string' || !/^[A-Z0-9]{8}$/i.test(code))
         throw pairingError('PAIRING_CODE_FAILED', 502);
+      // Keep the same pairing attempt stable during the browser display window.
+      nextAllowed = now() + 120_000;
       return code;
     } finally { pending = false; }
   };

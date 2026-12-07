@@ -6,7 +6,7 @@ function setup() {
   let calls = 0, time = 0, ready = true;
   let socket = { authState: { creds: { registered: false } }, requestPairingCode: async () => { calls++; return 'AB12CD34'; } };
   const request = pairing.createPairingCodeRequester({ getSocket: () => socket, isPairing: () => ready, now: () => time });
-  return { request, socket, calls: () => calls, advance: () => { time += 30_000; }, replace: () => { socket = null; }, unready: () => { ready = false; } };
+  return { request, socket, calls: () => calls, advance: () => { time += 120_000; }, replace: () => { socket = null; }, unready: () => { ready = false; } };
 }
 test('requires valid international phone and an unregistered pairing socket', async () => {
   const f = setup();
