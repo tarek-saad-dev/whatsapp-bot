@@ -108,10 +108,13 @@ router.post('/:accountKey/pairing-code', async (req, res) => {
     return res.status(400).json({ success: false, code: 'INVALID_PAIRING_PHONE' });
   try {
     const pairingCode = await getWhatsAppAccountManager().requestPairingCode(accountKey, phoneNumber);
+    console.info('[phone-pairing-api]', JSON.stringify({ outcome: 'generated', status: 200 }));
     return res.json({ success: true, pairingCode });
   } catch (err) {
     const statuses = { PAIRING_NOT_READY: 409, PAIRING_RATE_LIMITED: 429, INVALID_PAIRING_PHONE: 400 };
     const known = Object.hasOwn(statuses, err?.code);
+    const safeCode = known ? err.code : ['IPC_TIMEOUT', 'WORKER_EXIT', 'IPC_UNAVAILABLE'].includes(err?.code) ? err.code : 'PAIRING_CODE_FAILED';
+    console.warn('[phone-pairing-api]', JSON.stringify({ outcome: safeCode, status: known ? statuses[err.code] : 502 }));
     return res.status(known ? statuses[err.code] : 502).json({
       success: false, code: known ? err.code : 'PAIRING_CODE_FAILED',
       error: 'WhatsApp pairing code unavailable',
