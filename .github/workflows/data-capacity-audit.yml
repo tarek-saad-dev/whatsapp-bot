@@ -31,16 +31,19 @@ jobs:
           python3 - "$PID" <<'PY'
           import os, sys, json, subprocess, pwd
           pid=int(sys.argv[1])
+          stage="CWD"
           try:
               cwd=os.readlink(f"/proc/{pid}/cwd")
-              if cwd!="/home/drvowa/app":
+              if cwd!=os.path.realpath("/home/drvowa/app"):
                   raise ValueError("working directory changed")
+              stage="SERVICE_IDENTITY"
               owner=os.stat(f"/proc/{pid}").st_uid
               if owner==0:
                   raise ValueError("refuse root audit")
               user=pwd.getpwuid(owner)
+              stage="SERVICE_ENV"
               raw=open(f"/proc/{pid}/environ","rb").read()
-              env=dict(x.split("=",1) for x in raw.decode(errors="strict").split("\\0") if "=" in x)
+              env=dict(x.split("=",1) for x in raw.decode(errors="strict").split(chr(0)) if "=" in x)
               del raw
               def drop():
                   os.initgroups(user.pw_name,user.pw_gid)
@@ -62,10 +65,12 @@ jobs:
                           print(label+"="+json.dumps({k:data.get(k) for k in ["sampledAtUtc","engine","backup","disk","retention","expressLimitMiB","status","issues","backupVerification"]}))
                           return
                   print(label+"_UNAVAILABLE")
+              stage="MEDIA_CLI"
               run("scripts/media-inventory.ts","MEDIA_AUDIT")
+              stage="DATA_HEALTH_CLI"
               run("scripts/data-health.ts","DATA_HEALTH")
               print("AUDIT_RUNTIME_STILL_ACTIVE="+str(os.path.exists(f"/proc/{pid}")).lower())
           except Exception:
-              print("AUDIT_UNAVAILABLE")
+              print("AUDIT_UNAVAILABLE_STAGE="+stage)
           PY
           REMOTE
