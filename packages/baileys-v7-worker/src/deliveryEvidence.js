@@ -5,7 +5,7 @@ function jid(value) {
   const m = /^([0-9]+)(?::[0-9]+)?@(s\.whatsapp\.net|lid)$/.exec(String(value || ''));
   return m ? m[1] + '@' + m[2] : null;
 }
-export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs = 30 * 60_000 } = {}) {
+export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs = 30 * 60_000, onConfirmed = () => {} } = {}) {
   let connected = false, inboundAt = null, deliveredAt = null;
   let pending = new Map();
   const confirmed = new Map();
@@ -35,7 +35,7 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
       for (const address of addresses) pending.get(id).addresses.add(address);
       return false;
     }
-    pending.set(id, { addresses, expiresAt: now() + ttlMs });
+    pending.set(id, { addresses, originalJid: jid(originalJid), sentAt: now(), expiresAt: now() + ttlMs });
     while (pending.size > maxEntries) pending.delete(pending.keys().next().value);
     return true;
   }
@@ -49,6 +49,8 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     confirmed.set(id, {expiresAt: now()+ttlMs});
     while (confirmed.size > maxEntries) confirmed.delete(confirmed.keys().next().value);
     deliveredAt = new Date(now()).toISOString();
+    // The sink never participates in send success or changes live diagnostics.
+    try { onConfirmed({ providerMessageId: id, observedAt: deliveredAt, sentAt: entry.sentAt, contactKey: entry.originalJid }); } catch { /* sink reports its own failure */ }
     return true;
   }
   function snapshot() {

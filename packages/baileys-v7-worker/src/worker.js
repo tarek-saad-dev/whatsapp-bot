@@ -34,6 +34,7 @@ import { createCryptoHealth } from './cryptoHealth.js';
 import { createRetryStore } from './retryStore.js';
 import { createPendingRetryBridge } from './pendingRetryBridge.js';
 import { createDeliveryEvidence } from './deliveryEvidence.js';
+import { createOutboundReceiptQueue, createReceiptReporter } from './durableOutboundReceipts.js';
 import { resolveOutboundRoute, verifiedOutboundKey } from './outboundIdentity.js';
 import { createPeerCryptoHealth } from './peerCryptoHealth.js';
 import { createReconnectPolicy } from './reconnectPolicy.js';
@@ -81,7 +82,18 @@ let labelEventsSkipped = 0;
 const cryptoHealth = createCryptoHealth();
 const retryStore = createRetryStore();
 const pendingRetry = createPendingRetryBridge(retryStore);
-const deliveryEvidence = createDeliveryEvidence();
+const durableReceiptsEnabled = S2S_ENABLED && process.env.V7_DURABLE_OUTBOUND_RECEIPTS === 'true';
+const outboundReceipts = durableReceiptsEnabled ? createOutboundReceiptQueue({ file: path.join(AUTH_DIR, 'v7-outbound-receipts.json') }) : null;
+const outboundReceiptReporter = outboundReceipts ? createReceiptReporter({
+  queue: outboundReceipts, accountKey: ACCOUNT_KEY,
+  baseUrl: process.env.DRVOWA_SAAS_BASE_URL || 'http://127.0.0.1:3100',
+  token: process.env.DRVOWA_RUNTIME_TOKEN,
+  refreshPolicy: () => historyPrivacy.get(),
+  allowed: row => historyPrivacy.contactAllowed(row.contactKey) && !historyPrivacy.beforeReset(row.sentAt),
+}) : null;
+const deliveryEvidence = createDeliveryEvidence({ onConfirmed: receipt => {
+  if (outboundReceipts && !outboundReceipts.capture(receipt)) console.warn('[v7-reliability] outbound_receipt_capture_unavailable');
+} });
 const peerCryptoHealth = createPeerCryptoHealth();
 const reconnectPolicy = createReconnectPolicy();
 const incidentStore = createIncidentStore(path.join(AUTH_DIR, 'v7-reliability-incidents.json'));
@@ -161,6 +173,7 @@ function getStatus() {
     cryptoHealth: cryptoHealth.snapshot(),
     outboundRetry: { ...retryStore.stats(), early: pendingRetry.stats() },
     deliveryEvidence: deliveryEvidence.snapshot(),
+    durableOutboundReceipts: outboundReceipts ? { ...outboundReceipts.stats(), ...outboundReceiptReporter.stats() } : { enabled: false },
     peerCryptoHealth: peerCryptoHealth.snapshot(),
     // The SaaS dashboard must distinguish a stopped delivery timer from an
     // older runtime omitting the liveness field. V6 already reports "running".
@@ -959,9 +972,10 @@ async function main() {
   mediaTimer = setInterval(() => void flushMediaSpool(), 5000);
   void flushMediaSpool();
   void flushMirrorSpool();
-  receiptTimer = setInterval(() => void reportInboundReceipts(), 30_000);
+  receiptTimer = setInterval(() => { void reportInboundReceipts(); if (!stopping) void outboundReceiptReporter?.flush(); }, 30_000);
   void flushInboundSpool();
   void reportInboundReceipts();
+  void outboundReceiptReporter?.flush();
   setState('STARTING');
   incidentTimer = setInterval(() => {
     if (stopping) return;
