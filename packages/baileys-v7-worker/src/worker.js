@@ -13,6 +13,7 @@ import { normalizeMirrorChat, normalizeMirrorMessage, confirmedCampaignMirror } 
 import { normalizeLabelEdit, normalizeLabelAssociation } from './labelSync.js';
 import { createDurableMirrorSpool } from './durableMirrorSpool.js';
 import { createHistoryPrivacyPolicy, allowsMirrorEvent, allowsMediaEvent } from './historyPrivacy.js';
+import pairingCodeSupport from '../../../services/drvowa/pairingCode.js';
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
@@ -115,6 +116,10 @@ const snapshot = {
 
 let sock = null;
 let stopping = false;
+const requestPairingCode = pairingCodeSupport.createPairingCodeRequester({
+  getSocket: () => sock,
+  isPairing: () => !stopping && snapshot.state === 'QR_REQUIRED' && Boolean(snapshot.qr),
+});
 let saveCreds = null;
 let deliverer = null;
 /** @type {Promise<void>|null} */
@@ -881,6 +886,11 @@ process.on('message', async (msg) => {
     if (type === 'getDeliveryEvidence') {
       const ids=Array.isArray(msg.ids)?msg.ids.filter(id=>typeof id==='string'&&id.length<=256).slice(0,50):[];
       process.send?.({type:'reply',requestId,ok:true,records:deliveryEvidence.lookup(ids)});
+      return;
+    }
+    if (type === 'requestPairingCode') {
+      const pairingCode = await requestPairingCode(msg.phoneNumber);
+      process.send?.({ type: 'reply', requestId, ok: true, pairingCode });
       return;
     }
     if (type === 'getQr') {

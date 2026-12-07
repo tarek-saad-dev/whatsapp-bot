@@ -422,6 +422,16 @@ function createV7WorkerProvider({
     return child?.connected && lastStatus.state === CONNECTION_STATES.QR_REQUIRED && lastStatus.qrAvailable ? lastQr : null;
   }
 
+  async function requestPairingCode(phoneNumber) {
+    const owner = child;
+    if (!owner?.connected || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED)
+      throw Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY' });
+    const reply = await sendIpc({ type: 'requestPairingCode', phoneNumber });
+    if (owner !== child || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED)
+      throw Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY' });
+    return reply.pairingCode;
+  }
+
   async function refreshQr() {
     if (!child?.connected || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED || !lastStatus.qrAvailable) return { accountKey, qr: null, qrAvailable: false };
     const owner = child; const generation = qrGeneration;
@@ -496,6 +506,7 @@ function createV7WorkerProvider({
     getStatus,
     getQr,
     refreshQr,
+    requestPairingCode,
     getDeliveryEvidence,
     send,
     // test hooks
