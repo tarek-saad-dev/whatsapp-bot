@@ -439,6 +439,7 @@ function createBaileysProvider({
     send,
     getStatus,
     getQr,
+    requestPairingCode: (phoneNumber) => transport.requestPairingCode(phoneNumber),
     getInboundEvents,
     _transport: transport,
     _spool: spool,

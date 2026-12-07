@@ -99,6 +99,26 @@ router.get('/:accountKey/status', (req, res) => {
   }
 });
 
+router.post('/:accountKey/pairing-code', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const accountKey = parseAccountKey(req, res);
+  if (!accountKey) return;
+  const phoneNumber = req.body?.phoneNumber;
+  if (typeof phoneNumber !== 'string' || !/^[1-9]\d{6,14}$/.test(phoneNumber))
+    return res.status(400).json({ success: false, code: 'INVALID_PAIRING_PHONE' });
+  try {
+    const pairingCode = await getWhatsAppAccountManager().requestPairingCode(accountKey, phoneNumber);
+    return res.json({ success: true, pairingCode });
+  } catch (err) {
+    const statuses = { PAIRING_NOT_READY: 409, PAIRING_RATE_LIMITED: 429, INVALID_PAIRING_PHONE: 400 };
+    const known = Object.hasOwn(statuses, err?.code);
+    return res.status(known ? statuses[err.code] : 502).json({
+      success: false, code: known ? err.code : 'PAIRING_CODE_FAILED',
+      error: 'WhatsApp pairing code unavailable',
+    });
+  }
+});
+
 router.get('/:accountKey/qr', (req, res) => {
   const accountKey = parseAccountKey(req, res);
   if (!accountKey) return;

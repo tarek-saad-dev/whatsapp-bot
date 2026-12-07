@@ -354,6 +354,20 @@ function createWhatsAppAccountManager({
     });
   }
 
+  async function requestPairingCode(accountKey, phoneNumber) {
+    assertEnabled();
+    const key = requireValidKey(accountKey);
+    const entry = accounts.get(key);
+    const unavailable = () => Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY', status: 409 });
+    const available = () => entry && accounts.get(key) === entry
+      && !starts.has(key) && !stops.has(key) && !unlinks.has(key) && !recovering.has(key)
+      && entry.provider.getStatus().state === CONNECTION_STATES.QR_REQUIRED;
+    if (!available() || typeof entry.provider.requestPairingCode !== 'function') throw unavailable();
+    const code = await entry.provider.requestPairingCode(phoneNumber);
+    if (!available()) throw unavailable();
+    return code;
+  }
+
   function qr(accountKey) {
     assertEnabled();
     const key = requireValidKey(accountKey);
@@ -478,6 +492,7 @@ function createWhatsAppAccountManager({
     unlink,
     status,
     qr,
+    requestPairingCode,
     getDeliveryEvidence,
     send,
     listAccountKeys,

@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const { createPairingCodeRequester } = require('../../drvowa/pairingCode');
 const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
     DisconnectReason,
@@ -280,6 +281,11 @@ function createBaileysTransport({
             inbox: getInboxStatus(),
         };
     }
+
+    const requestPairingCode = createPairingCodeRequester({
+        getSocket: () => sock,
+        isPairing: () => !stopping && !ready && qrRequired && Boolean(lastQr),
+    });
 
     /** Ephemeral QR payload — runtime memory only; never log the raw value. */
     function getQr() {
@@ -1289,6 +1295,7 @@ function createBaileysTransport({
         isReady,
         getStatus,
         getQr,
+        requestPairingCode,
         getDiagnostics,
         getInboxStatus,
         connect,
