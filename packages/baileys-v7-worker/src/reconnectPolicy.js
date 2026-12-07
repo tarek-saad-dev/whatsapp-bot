@@ -1,16 +1,17 @@
 // Socket-only recovery. Never sends application messages or changes stored auth.
 const transient = new Set([408, 428, 503, 515]);
 export function createReconnectPolicy({ now = Date.now, maxAttempts = 6, stableMs = 60_000 } = {}) {
-  let attempts = 0, openedAt = null, last = 'IDLE', badSessionRetried = false;
+  let attempts = 0, openedAt = null, last = 'IDLE', ambiguousSessionRetried = false;
   function opened() { if (openedAt === null) openedAt = now(); last = 'CONNECTED'; }
   function closed(code) {
-    if (openedAt !== null && now() - openedAt >= stableMs) { attempts = 0; badSessionRetried = false; }
+    if (openedAt !== null && now() - openedAt >= stableMs) { attempts = 0; ambiguousSessionRetried = false; }
     openedAt = null;
     if (code === 401) { last = 'LOGGED_OUT'; return { action: last }; }
-    // 500 (badSession) is not proof that auth can be safely erased. Try once
-    // with the same auth and a cooling delay, then fail closed on recurrence.
-    if (code === 500 && !badSessionRetried && attempts < maxAttempts) {
-      badSessionRetried = true;
+    // CUT recovered from 405 using its existing auth. Like 500 (badSession),
+    // 405 is ambiguous, not proof that auth should be erased. Share ONE
+    // cooled socket retry across both codes; fail closed on recurrence.
+    if ((code === 405 || code === 500) && !ambiguousSessionRetried && attempts < maxAttempts) {
+      ambiguousSessionRetried = true;
       attempts++;
       last = 'RETRY_SCHEDULED';
       return { action: last, delayMs: 30_000 };
