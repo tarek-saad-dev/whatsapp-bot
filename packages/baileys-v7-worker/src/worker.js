@@ -119,6 +119,7 @@ let stopping = false;
 const requestPairingCode = pairingCodeSupport.createPairingCodeRequester({
   getSocket: () => sock,
   isPairing: () => !stopping && snapshot.state === 'QR_REQUIRED' && Boolean(snapshot.qr),
+  onDiagnostic: (event) => console.info('[phone-pairing-v7]', JSON.stringify(event)),
 });
 let saveCreds = null;
 let deliverer = null;
@@ -648,7 +649,7 @@ async function startSocket() {
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     logger,
-    browser: Browsers.ubuntu('DRVOWA-Baileys-V7'),
+    browser: pairingCodeSupport.selectV7Browser(Browsers, state.creds.registered),
     syncFullHistory: historyPrivacy.current() === 'allow',
     shouldSyncHistoryMessage: () => historyPrivacy.current() === 'allow',
     markOnlineOnConnect: false,

@@ -285,6 +285,7 @@ function createBaileysTransport({
     const requestPairingCode = createPairingCodeRequester({
         getSocket: () => sock,
         isPairing: () => !stopping && !ready && qrRequired && Boolean(lastQr),
+        onDiagnostic: (event) => logger.info('[phone-pairing-v6]', event),
     });
 
     /** Ephemeral QR payload — runtime memory only; never log the raw value. */

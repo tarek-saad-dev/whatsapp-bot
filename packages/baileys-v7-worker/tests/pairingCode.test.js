@@ -31,3 +31,26 @@ test('rejects stale socket results and sanitizes upstream errors', async () => {
   g.socket.requestPairingCode = async () => { throw new Error('secret detail'); };
   await assert.rejects(g.request('201234567890'), { code: 'PAIRING_CODE_FAILED', message: 'WhatsApp pairing code unavailable' });
 });
+
+test('selects a supported browser only for unregistered V7 sessions', () => {
+  const Browsers = { ubuntu: name => ['Ubuntu', name, '22.04'] };
+  assert.equal(pairing.selectV7Browser(Browsers, false)[1], 'Chrome');
+  assert.equal(pairing.selectV7Browser(Browsers, true)[1], 'DRVOWA-Baileys-V7');
+  assert.equal(pairing.selectV7Browser(Browsers, undefined)[1], 'DRVOWA-Baileys-V7');
+});
+test('new socket generation is not blocked by the previous generation cooldown', async () => {
+  const make = () => ({ authState: { creds: { registered: false } }, requestPairingCode: async () => 'AB12CD34' });
+  let socket = make();
+  const request = pairing.createPairingCodeRequester({ getSocket: () => socket, isPairing: () => true, now: () => 1 });
+  await request('12025550123');
+  await assert.rejects(request('12025550123'), { code: 'PAIRING_RATE_LIMITED' });
+  socket = make();
+  assert.equal(await request('12025550123'), 'AB12CD34');
+});
+test('diagnostics disclose only safe status metadata and never native error content', async () => {
+  const events = [];
+  const socket = { authState: { creds: { registered: false } }, requestPairingCode: async () => { throw Object.assign(new Error('private credential AB12CD34 12025550123'), { output: { statusCode: 428 } }); } };
+  const request = pairing.createPairingCodeRequester({ getSocket: () => socket, isPairing: () => true, onDiagnostic: event => events.push(event) });
+  await assert.rejects(request('12025550123'), { code: 'PAIRING_CODE_FAILED' });
+  assert.deepEqual(events, [{ stage: 'native_request_started' }, { stage: 'native_request_failed', upstreamStatus: 428 }]);
+});
