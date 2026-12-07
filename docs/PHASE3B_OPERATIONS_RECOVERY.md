@@ -128,3 +128,9 @@ After process restart:
 3. `outboundObservation.failed` climbing after 404×3? Fix autoresponse route version.
 4. `numberSafety` in `COOLDOWN`? Wait for `cooldownUntil` or inspect burst/fan-out causes.
 5. Need AI job drain health? Check **drvowa-autoresponse** worker, not this process.
+
+## V7 socket-only recovery for ambiguous disconnects
+
+- 405 and 500 share one delayed (30-second) reconnect attempt with existing auth per stable connection period; a repeated ambiguous failure requires operator review. A stable connection of at least 60 seconds resets the socket retry budget.
+- The parent treats both codes as terminal for automatic worker recycling after exit, preventing the supervisor from resetting that budget by repeatedly spawning workers. Explicit operator retry remains possible; never delete auth or force QR for these codes.
+- 401 still requires legitimate re-authentication. Unknown codes remain fail-closed. No guaranteed uptime: network or provider interruptions remain possible.
