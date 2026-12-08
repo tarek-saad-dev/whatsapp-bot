@@ -37,3 +37,23 @@ test('expired receipt metadata is pruned, not retried',t=>{
  const file=fixture(t);let time=now();const q=createOutboundReceiptQueue({file,now:()=>time});q.capture(row());time+=7*86400_000;
  assert.deepEqual(q.batch(()=>true),[]);assert.equal(q.stats().expired,1);
 });
+
+test('unchanged ack skips snapshot rewrite, and duplicate recipient mismatch is rejected',t=>{
+ const file=fixture(t),q=createOutboundReceiptQueue({file,now});q.capture(row());
+ const before=fs.statSync(file);
+ assert.equal(q.settle(q.batch(()=>true),[]),true);
+ assert.equal(fs.statSync(file).ino,before.ino);
+ assert.equal(q.capture({...row(),contactKey:'201001234568@s.whatsapp.net'}),false);
+ assert.deepEqual(q.batch(()=>true),[row()]);
+});
+test('interrupted pending write blocks startup without touching either snapshot',t=>{
+ const file=fixture(t);fs.writeFileSync(file+'.pending','fixture',{mode:0o600});
+ const q=createOutboundReceiptQueue({file,now});
+ assert.equal(q.stats().healthy,false);assert.equal(q.capture(row()),false);
+ assert.equal(fs.readFileSync(file+'.pending','utf8'),'fixture');assert.equal(fs.existsSync(file),false);
+});
+test('receipt metadata TTL is maintained even without reporter token',async t=>{
+ let time=now();const file=fixture(t),q=createOutboundReceiptQueue({file,now:()=>time});q.capture(row());
+ const reporter=createReceiptReporter({queue:q,accountKey:'synthetic',baseUrl:'https://example.invalid',token:'',now:()=>time,refreshPolicy:async()=>{throw Error('unexpected');},allowed:()=>true,fetchImpl:async()=>{throw Error('unexpected');}});
+ time+=7*86400_000;await reporter.flush();assert.equal(q.stats().expired,1);assert.equal(q.stats().pending,0);
+});

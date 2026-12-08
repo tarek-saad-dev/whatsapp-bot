@@ -32,7 +32,13 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     const id = String(key.id);
     if (confirmed.has(id)) return false;
     if (pending.has(id)) {
-      for (const address of addresses) pending.get(id).addresses.add(address);
+      // Never widen an existing ID's recipient binding on duplicate registration.
+      // A conflicting duplicate invalidates correlation rather than proving either send.
+      const old = pending.get(id);
+      if (old.originalJid !== jid(originalJid) || [...addresses].some(address => !old.addresses.has(address))) {
+        old.addresses.clear();
+        old.conflicted = true;
+      }
       return false;
     }
     pending.set(id, { addresses, originalJid: jid(originalJid), sentAt: now(), expiresAt: now() + ttlMs });
@@ -44,7 +50,7 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     sweep();
     const id = String(key.id || '');
     const entry = pending.get(id);
-    if (!entry || !entry.addresses.has(jid(key.remoteJid))) return false;
+    if (!entry || entry.conflicted || !entry.addresses.has(jid(key.remoteJid))) return false;
     pending.delete(id);
     confirmed.set(id, {expiresAt: now()+ttlMs});
     while (confirmed.size > maxEntries) confirmed.delete(confirmed.keys().next().value);
