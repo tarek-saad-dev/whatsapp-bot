@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    # Policy-only changes do not require a running application restart.
+    # All runtime changes retain the existing deployment route.
+    paths-ignore:
+      - 'AGENTS.md'
+      - '.github/workflows/deploy-vps.yml'
 
   workflow_dispatch:
 
