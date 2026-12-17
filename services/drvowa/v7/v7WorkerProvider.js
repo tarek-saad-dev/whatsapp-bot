@@ -276,7 +276,7 @@ function createV7WorkerProvider({
         lock = null;
       }
       if (lastStatus.state !== CONNECTION_STATES.LOGGED_OUT) {
-        const terminal=[401,403,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY';
+        const terminal=[401,403,405,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY';
         applyStatus({state:intentionalStop?'STOPPED':'ERROR',ready:false,qrAvailable:false,lastErrorCode:intentionalStop?null:terminal?'OPERATOR_REVIEW':'WORKER_EXIT'});
       }
       logger.warn?.('[v7-worker] exited', { accountKey, code, signal });
@@ -285,7 +285,7 @@ function createV7WorkerProvider({
 
   function recoveryEligible() {
     if(intentionalStop || lastStatus.state==='LOGGED_OUT' || lastStatus.qrAvailable) return false;
-    if([401,403,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY')return false;
+    if([401,403,405,411,440,500].includes(lastStatus.lastDisconnectCode)&&lastStatus.state!=='READY')return false;
     if(lastStatus.socketRecovery?.action==='OPERATOR_REVIEW' && lastStatus.lastErrorCode!=='RECONNECT_FAILED')return false;
     if(!child)return ['WORKER_EXIT','START_FAILED','EAGAIN','ENOMEM'].includes(lastStatus.lastErrorCode);
     if(Date.now()-lastHeartbeat>=60_000)return true;
