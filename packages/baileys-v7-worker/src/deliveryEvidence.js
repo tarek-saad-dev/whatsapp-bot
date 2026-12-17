@@ -5,7 +5,7 @@ function jid(value) {
   const m = /^([0-9]+)(?::[0-9]+)?@(s\.whatsapp\.net|lid)$/.exec(String(value || ''));
   return m ? m[1] + '@' + m[2] : null;
 }
-export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs = 30 * 60_000 } = {}) {
+export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs = 30 * 60_000, onConfirmed = () => {} } = {}) {
   let connected = false, inboundAt = null, deliveredAt = null;
   let pending = new Map();
   const confirmed = new Map();
@@ -49,6 +49,8 @@ export function createDeliveryEvidence({ now = Date.now, maxEntries = 512, ttlMs
     confirmed.set(id, {expiresAt: now()+ttlMs});
     while (confirmed.size > maxEntries) confirmed.delete(confirmed.keys().next().value);
     deliveredAt = new Date(now()).toISOString();
+    // Callback observes only an already validated recipient-matched positive receipt.
+    onConfirmed({providerMessageId:id,observedAt:deliveredAt});
     return true;
   }
   function snapshot() {

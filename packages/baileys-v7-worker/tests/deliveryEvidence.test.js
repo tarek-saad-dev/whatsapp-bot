@@ -52,3 +52,9 @@ test('reconnect resets evidence; bounded and expired entries do not prove delive
 });
 
 test('per-message evidence is bounded, exact, and expires',()=>{let now=0;const e=createDeliveryEvidence({now:()=>now,ttlMs:100,maxEntries:2});e.setConnected(true);e.recordSent(out,out.remoteJid);assert.deepEqual(e.lookup(['m1','missing']),[{id:'m1',status:'UNCONFIRMED'},{id:'missing',status:'UNKNOWN'}]);e.recordUpdate(out,3);assert.equal(e.lookup(['m1'])[0].status,'DELIVERED');now=100;assert.equal(e.lookup(['m1'])[0].status,'UNKNOWN');});
+
+test('persistent observer receives only exact positive receipt and never message content',()=>{
+ const seen=[];const e=createDeliveryEvidence({now:()=>1000,onConfirmed:r=>seen.push(r)});e.setConnected(true);e.recordSent(out,out.remoteJid);
+ e.recordUpdate(out,2);e.recordUpdate({...out,remoteJid:'999@s.whatsapp.net'},3);assert.deepEqual(seen,[]);
+ e.recordUpdate(out,3);e.recordUpdate(out,4);assert.deepEqual(seen,[{providerMessageId:'m1',observedAt:new Date(1000).toISOString()}]);
+});
