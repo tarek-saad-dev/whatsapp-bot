@@ -28,6 +28,11 @@ jobs:
           node --check packages/baileys-v7-worker/src/saasDeliver.js
           node --check packages/baileys-v7-worker/src/mirrorSync.js
           node --check packages/baileys-v7-worker/src/durableMirrorSpool.js
+      - name: Offline session recovery checkpoint tests (synthetic only)
+        run: |
+          bash -n scripts/drvo-runtime-checkpoint-backup.sh
+          node --check scripts/runtime-recovery-inventory.js
+          node --test tests/runtime-recovery.node.test.cjs
       - name: Label event durability and identity safety
         run: node --test tests/label-sync.node.test.cjs
       - name: Durable capture crash/retry regression
