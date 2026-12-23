@@ -170,6 +170,43 @@ function createManagedAccountRegistry({
     return listRunningEntries().map((e) => e.accountKey);
   }
 
+  /** All registry entries (RUNNING and STOPPED), for admin/orphan review. */
+  function listEntries() {
+    const doc = cache || readSync();
+    const out = [];
+    for (const [key, entry] of Object.entries(doc.accounts || {})) {
+      const validated = validateAccountKey(key);
+      if (!validated.ok || !entry || typeof entry !== 'object') continue;
+      out.push({
+        accountKey: validated.accountKey,
+        desiredState: entry.desiredState === DESIRED_RUNNING ? DESIRED_RUNNING : DESIRED_STOPPED,
+        runtimeEngine: entry.runtimeEngine === 'BAILEYS_V7' ? 'BAILEYS_V7' : 'BAILEYS_V6',
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Permanently remove an account from the registry so boot recovery can
+   * never resurrect it. Returns true when an entry existed. Idempotent.
+   */
+  function remove(accountKey) {
+    const validated = validateAccountKey(accountKey);
+    if (!validated.ok) {
+      const err = new Error(validated.error);
+      err.code = 'INVALID_ACCOUNT_KEY';
+      throw err;
+    }
+    const doc = normalizeDoc(cache || readSync());
+    if (!Object.prototype.hasOwnProperty.call(doc.accounts, validated.accountKey)) {
+      return false;
+    }
+    delete doc.accounts[validated.accountKey];
+    writeAtomic(doc);
+    return true;
+  }
+
   function getFilePath() {
     return filePath;
   }
@@ -181,6 +218,8 @@ function createManagedAccountRegistry({
     getRuntimeEngine,
     listRunningAccountKeys,
     listRunningEntries,
+    listEntries,
+    remove,
     getFilePath,
     DESIRED_RUNNING,
     DESIRED_STOPPED,
