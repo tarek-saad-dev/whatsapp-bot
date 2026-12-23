@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
-const { createPairingCodeRequester } = require('../../drvowa/pairingCode');
+const { createPairingSession, isValidPairingPhone, pairingError } = require('../../drvowa/pairingCode');
 const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
     DisconnectReason,
@@ -97,6 +97,8 @@ function createBaileysTransport({
     let listening = false;
     let reconnectTimer = null;
     let reconnectOpening=false;
+    let credsRegistered = null;
+    let pairingPrepareChain = Promise.resolve();
     let recoveryBlocked=false;
     const terminalCodes=new Set([401,403,411,440,500]);
     let connectGeneration = 0;
@@ -282,11 +284,42 @@ function createBaileysTransport({
         };
     }
 
-    const requestPairingCode = createPairingCodeRequester({
-        getSocket: () => sock,
-        isPairing: () => !stopping && !ready && qrRequired && Boolean(lastQr),
+    const pairingSession = createPairingSession({
         onDiagnostic: (event) => logger.info('[phone-pairing-v6]', event),
     });
+
+    /**
+     * Start (or reuse) a phone-number pairing generation. Returns the
+     * generation snapshot immediately; a fresh socket generation is
+     * prepared in the background and the code is requested automatically
+     * at its first QR event (see pairingCode.js). Poll getPairingStatus().
+     */
+    function beginPairing(phoneNumber) {
+        if (!isValidPairingPhone(phoneNumber)) throw pairingError('INVALID_PAIRING_PHONE', 400);
+        if (ready) return pairingSession.noteConnected(phoneNumber);
+        const result = pairingSession.begin(phoneNumber);
+        if (result.action !== 'new') return result.snapshot;
+        if (loggedOut) return pairingSession.markFailed('LOGGED_OUT');
+        if (credsRegistered === true) return pairingSession.markFailed('ALREADY_REGISTERED');
+        const generation = result.generation;
+        // Serialize socket preparation so concurrent generations can never
+        // race two sockets for one account.
+        pairingPrepareChain = pairingPrepareChain.then(async () => {
+            if (pairingSession.generationId() !== generation || !pairingSession.isActive()) return;
+            listening = true;
+            clearReconnectTimer();
+            await connect();
+        }).catch(() => {
+            if (pairingSession.generationId() === generation) {
+                pairingSession.markFailed('PAIRING_START_FAILED');
+            }
+        });
+        return result.snapshot;
+    }
+
+    function getPairingStatus() {
+        return pairingSession.snapshot({ deliver: true });
+    }
 
     /** Ephemeral QR payload — runtime memory only; never log the raw value. */
     function getQr() {
@@ -954,9 +987,20 @@ function createBaileysTransport({
         const { state, saveCreds } = await useAuthState(authDir);
         saveCredsFn = saveCreds;
         authLoaded = Boolean(state && state.creds);
-        const { version } = await fetchVersion();
+        credsRegistered = state?.creds?.registered === true;
+        // Keep the fetched WA version for existing sessions; a fetch
+        // failure must not block socket (or pairing generation) startup —
+        // fall back to the library's bundled version like the V7 worker.
+        let version;
+        try {
+            ({ version } = await fetchVersion());
+        } catch {
+            version = undefined;
+        }
         if(stopping||generation!==connectGeneration)return;
 
+        // No browser override: the library default is used for every
+        // socket, including phone-pairing generations (reference parity).
         const socket = makeSocket({
             version,
             auth: state,
@@ -1038,8 +1082,16 @@ function createBaileysTransport({
                 if (printQrToTerminal) {
                     qrcode.generate(qr, { small: true });
                 }
+                // Pairing generation: request the code at the first QR,
+                // once per generation, for unregistered creds only.
+                void pairingSession.onQr({
+                    socket,
+                    registered: socket.authState?.creds?.registered === true || credsRegistered === true,
+                });
             }
             if (connection === 'open') {
+                credsRegistered = true;
+                pairingSession.onOpen();
                 ready = true;
                 qrRequired = false;
                 lastQr = null;
@@ -1081,7 +1133,17 @@ function createBaileysTransport({
                     }
                 }
 
-                if (!stopping && !isLoggedOut && !recoveryBlocked && sock === socket) scheduleReconnect();
+                // 515 during pairing setup: reconnect immediately inside
+                // the same generation, keeping the code/state.
+                const pairingRestart = pairingSession.onClose(statusCode).reconnect;
+                if (pairingRestart && !stopping && sock === socket) {
+                    clearReconnectTimer();
+                    reconnectOpening = true;
+                    connect().catch(() => {
+                        lastError = 'RECONNECT_FAILED';
+                        scheduleReconnect();
+                    }).finally(() => { reconnectOpening = false; });
+                } else if (!stopping && !isLoggedOut && !recoveryBlocked && sock === socket) scheduleReconnect();
             }
         });
 
@@ -1150,6 +1212,7 @@ function createBaileysTransport({
     }
 
     async function logout() {
+        pairingSession.reset();
         const current=sock;
         if(!current || !ready) throw Object.assign(new Error('Session not ready'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
         await current.logout('User requested unlink');
@@ -1157,6 +1220,7 @@ function createBaileysTransport({
     }
 
     async function stop() {
+        pairingSession.reset();
         stopping = true;
         connectGeneration++;
         listening = false;
@@ -1296,7 +1360,8 @@ function createBaileysTransport({
         isReady,
         getStatus,
         getQr,
-        requestPairingCode,
+        beginPairing,
+        getPairingStatus,
         getDiagnostics,
         getInboxStatus,
         connect,

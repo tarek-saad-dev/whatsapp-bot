@@ -149,6 +149,7 @@ function createV7WorkerProvider({
     },
   };
   let lastQr = null;
+  let lastPairing = null;
   let stateSince = Date.now();
   let lastHeartbeat = Date.now();
   let intentionalStop = false;
@@ -243,6 +244,7 @@ function createV7WorkerProvider({
       throw Object.assign(new Error('V7 worker already running'), { code: 'ALREADY_STARTED' });
     }
     intentionalStop=false;
+    lastPairing=null;
     lastHeartbeat=Date.now();
     lock = acquireAuthLock(authDir);
     child = forkFn(workerEntry, [], {
@@ -271,6 +273,9 @@ function createV7WorkerProvider({
       pending.clear();
       child = null;
       lastQr = null; qrGeneration++;
+      if (lastPairing && ['starting', 'code_ready', 'awaiting_code'].includes(lastPairing.state)) {
+        lastPairing = { state: 'failed', errorCode: intentionalStop ? 'PAIRING_STOPPED' : 'WORKER_EXIT' };
+      }
       if (lock) {
         lock.release();
         lock = null;
@@ -345,6 +350,7 @@ function createV7WorkerProvider({
     intentionalStop=true;
     outboundObservationWorker.stop();
     if (!child) {
+      lastPairing = null;
       lastStatus = {
         ...lastStatus,
         state: CONNECTION_STATES.STOPPED,
@@ -382,6 +388,7 @@ function createV7WorkerProvider({
       });
     });
     if (child || lock) throw Object.assign(new Error('Previous WhatsApp worker has not exited'),{code:'WORKER_STOP_PENDING',status:409});
+    lastPairing = null;
     lastStatus = {
       ...lastStatus,
       state: CONNECTION_STATES.STOPPED,
@@ -422,14 +429,37 @@ function createV7WorkerProvider({
     return child?.connected && lastStatus.state === CONNECTION_STATES.QR_REQUIRED && lastStatus.qrAvailable ? lastQr : null;
   }
 
-  async function requestPairingCode(phoneNumber) {
-    const owner = child;
-    if (!owner?.connected || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED)
-      throw Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY' });
-    const reply = await sendIpc({ type: 'requestPairingCode', phoneNumber });
-    if (owner !== child || lastStatus.state !== CONNECTION_STATES.QR_REQUIRED)
-      throw Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY' });
-    return reply.pairingCode;
+  /**
+   * Start/reuse a phone-number pairing generation in the worker. Returns
+   * the generation snapshot immediately; the worker prepares a fresh
+   * socket and requests the code automatically at its first QR event.
+   */
+  async function startPairing(phoneNumber) {
+    if (!child) await start();
+    if (!child?.connected) return { state: 'failed', errorCode: 'WORKER_UNAVAILABLE' };
+    try {
+      const reply = await sendIpc({ type: 'beginPairing', phoneNumber });
+      lastPairing = reply.pairing || { state: 'failed', errorCode: 'WORKER_UNAVAILABLE' };
+      return lastPairing;
+    } catch (err) {
+      if (err?.code === 'INVALID_PAIRING_PHONE') throw err;
+      lastPairing = { state: 'failed', errorCode: 'WORKER_UNAVAILABLE' };
+      return lastPairing;
+    }
+  }
+
+  async function getPairingStatus() {
+    if (!child?.connected) return lastPairing || { state: 'idle' };
+    try {
+      const reply = await sendIpc({ type: 'getPairingStatus' });
+      lastPairing = reply.pairing || lastPairing || { state: 'idle' };
+      return lastPairing;
+    } catch {
+      if (lastPairing && ['starting', 'code_ready', 'awaiting_code'].includes(lastPairing.state)) {
+        lastPairing = { state: 'failed', errorCode: 'WORKER_UNAVAILABLE' };
+      }
+      return lastPairing || { state: 'idle' };
+    }
   }
 
   async function refreshQr() {
@@ -506,7 +536,8 @@ function createV7WorkerProvider({
     getStatus,
     getQr,
     refreshQr,
-    requestPairingCode,
+    startPairing,
+    getPairingStatus,
     getDeliveryEvidence,
     send,
     // test hooks
