@@ -20,6 +20,7 @@ describe('DRVOWA /api/accounts S2S auth', () => {
     process.env.DRVOWA_MULTI_ACCOUNT_ENABLED = 'true';
     process.env.DRVOWA_RUNTIME_TOKEN = 'test-runtime-token';
     process.env.DRVOWA_MANAGED_REGISTRY_FILE = path.join(tmpDir, 'runtime-registry.json');
+    process.env.DRVOWA_BAILEYS_AUTH_ACCOUNTS_V7_DIR = path.join(tmpDir, 'accounts-v7');
 
     ({ app } = require('../../server.js'));
     ({
@@ -92,6 +93,7 @@ describe('DRVOWA /api/accounts S2S auth', () => {
     delete process.env.DRVOWA_MULTI_ACCOUNT_ENABLED;
     delete process.env.DRVOWA_RUNTIME_TOKEN;
     delete process.env.DRVOWA_MANAGED_REGISTRY_FILE;
+    delete process.env.DRVOWA_BAILEYS_AUTH_ACCOUNTS_V7_DIR;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -142,5 +144,49 @@ describe('DRVOWA /api/accounts S2S auth', () => {
       .set('Authorization', 'Bearer test-runtime-token');
     expect(res.status).toBe(200);
     expect(registry.getDesiredState('wa_api_stop')).toBe('STOPPED');
+  });
+
+  it('DELETE /:accountKey purges registry entry and is idempotent', async () => {
+    await request(app)
+      .post('/api/accounts/wa_api_purge/start')
+      .set('Authorization', 'Bearer test-runtime-token');
+    expect(registry.getDesiredState('wa_api_purge')).toBe('RUNNING');
+
+    const res = await request(app)
+      .delete('/api/accounts/wa_api_purge')
+      .set('Authorization', 'Bearer test-runtime-token');
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.result).toMatchObject({ existed: true, complete: true, registryRemoved: true });
+    expect(registry.listEntries()).toEqual([]);
+
+    const again = await request(app)
+      .post('/api/accounts/wa_api_purge/purge')
+      .set('Authorization', 'Bearer test-runtime-token');
+    expect(again.status).toBe(200);
+    expect(again.body.result).toMatchObject({ existed: false, complete: true });
+  });
+
+  it('DELETE purge requires s2s auth and rejects traversal keys', async () => {
+    const noAuth = await request(app).delete('/api/accounts/wa_api_purge');
+    expect(noAuth.status).toBe(401);
+    const bad = await request(app)
+      .delete('/api/accounts/..%2Foutside')
+      .set('Authorization', 'Bearer test-runtime-token');
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe('INVALID_ACCOUNT_KEY');
+  });
+
+  it('GET / lists sessions with masked keys only', async () => {
+    await request(app)
+      .post('/api/accounts/wa_api_list/start')
+      .set('Authorization', 'Bearer test-runtime-token');
+    const res = await request(app)
+      .get('/api/accounts')
+      .set('Authorization', 'Bearer test-runtime-token');
+    expect(res.status).toBe(200);
+    expect(res.body.sessions).toHaveLength(1);
+    expect(JSON.stringify(res.body)).not.toContain('wa_api_list');
+    expect(res.body.sessions[0]).toMatchObject({ live: true, inRegistry: true });
   });
 });
