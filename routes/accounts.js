@@ -41,6 +41,43 @@ function parseAccountKey(req, res) {
 router.use(requireS2S);
 router.use(requireMultiAccount);
 
+// Safe session inventory (masked keys, no paths/phones) for orphan review.
+router.get('/', (req, res) => {
+  try {
+    return res.json({ success: true, sessions: getWhatsAppAccountManager().listSessions() });
+  } catch (err) {
+    return res.status(err.status || 500).json({
+      success: false,
+      error: 'Session list unavailable',
+      code: err.code || 'SESSION_LIST_FAILED',
+    });
+  }
+});
+
+// Permanent purge for workspace deletion. Idempotent; partial failures are
+// reported with 207 and success=false so callers never assume a clean wipe.
+async function handlePurge(req, res) {
+  const accountKey = parseAccountKey(req, res);
+  if (!accountKey) return undefined;
+  try {
+    const result = await getWhatsAppAccountManager().purge(accountKey);
+    return res.status(result.complete ? 200 : 207).json({
+      success: result.complete,
+      code: result.complete ? undefined : 'PURGE_PARTIAL',
+      result,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({
+      success: false,
+      error: 'Account purge failed',
+      code: err.code || 'PURGE_FAILED',
+    });
+  }
+}
+
+router.delete('/:accountKey', handlePurge);
+router.post('/:accountKey/purge', handlePurge);
+
 router.post('/:accountKey/start', async (req, res) => {
   const accountKey = parseAccountKey(req, res);
   if (!accountKey) return;

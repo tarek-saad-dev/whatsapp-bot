@@ -10,6 +10,12 @@ const { CONNECTION_STATES } = require('./connectionStates');
 const { clearLoggedOutAuth } = require('./baileysAuthReset');
 const { isValidPairingPhone } = require('./pairingCode');
 const {
+  purgeAccountAuthDir,
+  listAuthDirAccountKeys,
+  authDirExists,
+  maskAccountKey,
+} = require('./accountPurge');
+const {
   createManagedAccountRegistry,
   DESIRED_RUNNING,
   DESIRED_STOPPED,
@@ -53,6 +59,7 @@ function createWhatsAppAccountManager({
   const recovering = new Set();
   const unlinks = new Map();
   const stops = new Map();
+  const purges = new Map();
   function unlinkBusy() { return Object.assign(new Error('Account unlink is in progress'), {code:'ACCOUNT_UNLINK_BUSY',status:409}); }
 
   function assertEnabled() {
@@ -221,7 +228,7 @@ function createWhatsAppAccountManager({
   async function recoverConnection(accountKey) {
     const key=requireValidKey(accountKey);
     if(!enabled() || registry.getDesiredState?.(key)!==DESIRED_RUNNING ||
-       starts.has(key)||stops.has(key)||unlinks.has(key)) return false;
+       starts.has(key)||stops.has(key)||unlinks.has(key)||purges.has(key)) return false;
     const entry=accounts.get(key);
     if(entry) {
       const status=entry.provider.getStatus();
@@ -247,7 +254,7 @@ function createWhatsAppAccountManager({
 
   async function start(accountKey, options = {}) {
     const key = requireValidKey(accountKey);
-    if (unlinks.has(key) || stops.has(key)) throw unlinkBusy();
+    if (unlinks.has(key) || stops.has(key) || purges.has(key)) throw unlinkBusy();
     if (recovering.has(key)) throw Object.assign(new Error('Automatic connection recovery in progress'),{code:'ACCOUNT_RECOVERY_BUSY',status:409});
     if (starts.has(key)) return starts.get(key);
     const attempt = startOnce(key, options);
@@ -262,7 +269,7 @@ function createWhatsAppAccountManager({
   async function stop(accountKey) {
     assertEnabled();
     const key = requireValidKey(accountKey);
-    if (unlinks.has(key) || starts.has(key)) throw unlinkBusy();
+    if (unlinks.has(key) || starts.has(key) || purges.has(key)) throw unlinkBusy();
     if (stops.has(key)) return stops.get(key);
     const attempt=stopOnce(key);
     stops.set(key,attempt);
@@ -301,7 +308,7 @@ function createWhatsAppAccountManager({
     assertEnabled();
     const key = requireValidKey(accountKey);
     if (unlinks.has(key)) return unlinks.get(key);
-    if (starts.has(key) || stops.has(key)) throw unlinkBusy();
+    if (starts.has(key) || stops.has(key) || purges.has(key)) throw unlinkBusy();
     const entry=accounts.get(key);
     if (!entry) throw Object.assign(new Error('No live session to unlink; reconnect or remove the linked device in WhatsApp'),{code:'UNLINK_SESSION_UNAVAILABLE',status:409});
     const attempt=Promise.resolve().then(async()=>{
@@ -382,10 +389,11 @@ function createWhatsAppAccountManager({
     if (!isValidPairingPhone(phoneNumber)) {
       throw Object.assign(new Error('Invalid pairing phone'), { code: 'INVALID_PAIRING_PHONE', status: 400 });
     }
-    if (unlinks.has(key) || stops.has(key) || recovering.has(key)) throw unlinkBusy();
+    if (unlinks.has(key) || stops.has(key) || purges.has(key) || recovering.has(key)) throw unlinkBusy();
     if (starts.has(key)) {
       try { await starts.get(key); } catch { /* pairing proceeds on current state */ }
     }
+    if (purges.has(key)) throw unlinkBusy();
     const engine = resolveEngine(key);
     const entry = getOrCreate(key, engine);
     if (typeof entry.provider.startPairing !== 'function') {
@@ -401,7 +409,7 @@ function createWhatsAppAccountManager({
     assertEnabled();
     const key = requireValidKey(accountKey);
     const entry = accounts.get(key);
-    if (!entry || typeof entry.provider.getPairingStatus !== 'function') {
+    if (!entry || purges.has(key) || typeof entry.provider.getPairingStatus !== 'function') {
       return { state: 'idle' };
     }
     return normalizePairingSnapshot(await entry.provider.getPairingStatus());
@@ -446,7 +454,7 @@ function createWhatsAppAccountManager({
       };
     }
 
-    if (unlinks.has(key)||stops.has(key)||recovering.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
+    if (unlinks.has(key)||stops.has(key)||purges.has(key)||recovering.has(key)) return {success:false,status:'failed',code:'NOT_READY',httpStatus:409};
     const current = entry.provider.getStatus();
     if (current.state === CONNECTION_STATES.LOGGED_OUT) {
       markLoggedOutStopped(key);
@@ -482,7 +490,7 @@ function createWhatsAppAccountManager({
     }
 
     try {
-      return await entry.queue.enqueue(() => unlinks.has(key) || stops.has(key) || recovering.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
+      return await entry.queue.enqueue(() => unlinks.has(key) || stops.has(key) || purges.has(key) || recovering.has(key) || accounts.get(key)!==entry ? {success:false,status:'failed',code:'NOT_READY',httpStatus:409} : entry.provider.send(phone, message, {idempotencyKey}));
     } catch (err) {
       if (err && err.code === 'QUEUE_FULL') {
         return {
@@ -495,6 +503,161 @@ function createWhatsAppAccountManager({
       }
       throw err;
     }
+  }
+
+  /**
+   * Permanent account purge for workspace deletion: stop the live session
+   * (either engine), erase BOTH engine auth/state directories so a stale
+   * V6/V7 pair can never compete again, and remove the registry entry so
+   * boot recovery cannot resurrect it. Idempotent: purging an unknown
+   * account succeeds with existed=false. Partial failures are reported in
+   * `failures`, never swallowed; the registry is pinned STOPPED first so a
+   * failed purge still cannot restart on reboot, and a retry can finish it.
+   */
+  async function purge(accountKey) {
+    assertEnabled();
+    const key = requireValidKey(accountKey);
+    if (purges.has(key)) return purges.get(key);
+    const attempt = Promise.resolve().then(async () => {
+      // Let any in-flight lifecycle operation settle before tearing down.
+      for (const pending of [starts.get(key), stops.get(key), unlinks.get(key)]) {
+        if (pending) { try { await pending; } catch (_) { /* settled */ } }
+      }
+      const failures = [];
+      const entry = accounts.get(key) || null;
+      const registryEntry = typeof registry.listEntries === 'function'
+        ? registry.listEntries().find((e) => e.accountKey === key) || null
+        : null;
+      const authBefore = {
+        v6: authDirExists(authBaseDir, key),
+        v7: authDirExists(authBaseDirV7, key),
+      };
+      const existed = Boolean(entry || registryEntry || authBefore.v6 || authBefore.v7);
+      const queueStats = entry?.queue.getStats?.() || null;
+
+      // Pin STOPPED before touching credentials: even if a later step fails,
+      // reboot recovery must not bring this account back.
+      if (registryEntry || entry) {
+        try {
+          registry.setDesiredState(key, DESIRED_STOPPED, {
+            runtimeEngine: entry?.runtimeEngine || registryEntry?.runtimeEngine,
+          });
+        } catch (_) {
+          failures.push({ stage: 'registry_stop', code: 'REGISTRY_WRITE_FAILED' });
+        }
+      }
+
+      let loggedOut = false;
+      let stopped = !entry;
+      if (entry) {
+        const current = entry.provider.getStatus();
+        if (current.state === CONNECTION_STATES.READY
+          && typeof entry.provider.logout === 'function') {
+          try {
+            await entry.provider.logout();
+            loggedOut = true;
+          } catch (_) {
+            failures.push({ stage: 'logout', code: 'LOGOUT_FAILED' });
+          }
+        } else if (current.state === CONNECTION_STATES.LOGGED_OUT) {
+          loggedOut = true;
+        }
+        try {
+          const status = await entry.provider.stop();
+          stopped = !status || status.state === CONNECTION_STATES.STOPPED || !status.ready;
+          if (!stopped) failures.push({ stage: 'stop', code: 'WORKER_STOP_PENDING' });
+        } catch (_) {
+          failures.push({ stage: 'stop', code: 'STOP_FAILED' });
+        }
+        accounts.delete(key);
+      }
+
+      const authDirs = {
+        v6: purgeAccountAuthDir(authBaseDir, key),
+        v7: purgeAccountAuthDir(authBaseDirV7, key),
+      };
+      for (const [engine, result] of Object.entries(authDirs)) {
+        if (result.errorCode) failures.push({ stage: `auth_dir_${engine}`, code: result.errorCode });
+      }
+
+      let registryRemoved = false;
+      if (typeof registry.remove === 'function') {
+        try {
+          registryRemoved = registry.remove(key);
+        } catch (_) {
+          failures.push({ stage: 'registry_remove', code: 'REGISTRY_WRITE_FAILED' });
+        }
+      } else if (registryEntry) {
+        failures.push({ stage: 'registry_remove', code: 'REGISTRY_REMOVE_UNSUPPORTED' });
+      }
+
+      const result = {
+        accountKey: key,
+        existed,
+        complete: failures.length === 0,
+        stopped,
+        loggedOut,
+        queuedSendsDropped: queueStats ? queueStats.queued : 0,
+        registryRemoved,
+        authDirs,
+        failures,
+      };
+      logger.info('[drvowa-purge] complete', {
+        accountKey: maskAccountKey(key),
+        existed,
+        complete: result.complete,
+        failures: failures.map((f) => f.code),
+      });
+      return result;
+    });
+    purges.set(key, attempt);
+    try { return await attempt; } finally { if (purges.get(key) === attempt) purges.delete(key); }
+  }
+
+  /**
+   * Safe session inventory for orphan review: registry + live + auth-dir
+   * accounts merged, keys masked, no paths/phones/credentials. The runtime
+   * cannot know which keys still have an app workspace; the admin compares
+   * this list against app accounts and purges orphans explicitly.
+   */
+  function listSessions() {
+    assertEnabled();
+    const byKey = new Map();
+    const ensure = (key) => {
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          accountKeyMasked: maskAccountKey(key),
+          state: CONNECTION_STATES.STOPPED,
+          runtimeEngine: null,
+          desiredState: null,
+          lastActivityAt: null,
+          live: false,
+          inRegistry: false,
+          authPresent: { v6: false, v7: false },
+        });
+      }
+      return byKey.get(key);
+    };
+    if (typeof registry.listEntries === 'function') {
+      for (const e of registry.listEntries()) {
+        const row = ensure(e.accountKey);
+        row.inRegistry = true;
+        row.desiredState = e.desiredState;
+        row.runtimeEngine = e.runtimeEngine;
+        row.lastActivityAt = e.updatedAt;
+      }
+    }
+    for (const key of listAuthDirAccountKeys(authBaseDir)) ensure(key).authPresent.v6 = true;
+    for (const key of listAuthDirAccountKeys(authBaseDirV7)) ensure(key).authPresent.v7 = true;
+    for (const [key, entry] of accounts.entries()) {
+      const row = ensure(key);
+      const status = entry.provider.getStatus();
+      row.live = true;
+      row.state = status.state;
+      row.runtimeEngine = entry.runtimeEngine;
+      row.lastActivityAt = status.lastConnectedAt || status.lastDisconnectAt || row.lastActivityAt;
+    }
+    return [...byKey.values()];
   }
 
   function listAccountKeys() {
@@ -529,6 +692,8 @@ function createWhatsAppAccountManager({
     recoverConnection,
     stop,
     unlink,
+    purge,
+    listSessions,
     status,
     qr,
     startPairingCode,
