@@ -99,6 +99,31 @@ router.get('/:accountKey/status', (req, res) => {
   }
 });
 
+// Phone-number pairing generations. POST starts a generation for the
+// number (or returns the in-flight one for the same number) and responds
+// immediately without waiting for the code; GET returns the current
+// generation state ('idle' when there is none). Shape:
+// { success: true, state, pairingCode?, expiresAt?, errorCode? } with
+// state in starting|code_ready|awaiting_code|connected|expired|failed
+// (plus idle on GET). Never log phone numbers or pairing codes.
+function pairingApiError(res, err) {
+  const statuses = {
+    INVALID_PAIRING_PHONE: 400,
+    PAIRING_NOT_READY: 409,
+    ACCOUNT_UNLINK_BUSY: 409,
+    ENGINE_OWNERSHIP_CONFLICT: 409,
+    MULTI_ACCOUNT_DISABLED: 503,
+  };
+  const known = Object.hasOwn(statuses, err?.code);
+  const status = known ? statuses[err.code] : 502;
+  console.warn('[phone-pairing-api]', JSON.stringify({ outcome: known ? err.code : 'PAIRING_CODE_FAILED', status }));
+  return res.status(status).json({
+    success: false,
+    code: known ? err.code : 'PAIRING_CODE_FAILED',
+    error: 'WhatsApp pairing code unavailable',
+  });
+}
+
 router.post('/:accountKey/pairing-code', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const accountKey = parseAccountKey(req, res);
@@ -107,18 +132,23 @@ router.post('/:accountKey/pairing-code', async (req, res) => {
   if (typeof phoneNumber !== 'string' || !/^[1-9]\d{6,14}$/.test(phoneNumber))
     return res.status(400).json({ success: false, code: 'INVALID_PAIRING_PHONE' });
   try {
-    const pairingCode = await getWhatsAppAccountManager().requestPairingCode(accountKey, phoneNumber);
-    console.info('[phone-pairing-api]', JSON.stringify({ outcome: 'generated', status: 200 }));
-    return res.json({ success: true, pairingCode });
+    const snapshot = await getWhatsAppAccountManager().startPairingCode(accountKey, phoneNumber);
+    console.info('[phone-pairing-api]', JSON.stringify({ outcome: snapshot.state, status: 200 }));
+    return res.json({ success: true, ...snapshot });
   } catch (err) {
-    const statuses = { PAIRING_NOT_READY: 409, PAIRING_RATE_LIMITED: 429, INVALID_PAIRING_PHONE: 400 };
-    const known = Object.hasOwn(statuses, err?.code);
-    const safeCode = known ? err.code : ['IPC_TIMEOUT', 'WORKER_EXIT', 'IPC_UNAVAILABLE'].includes(err?.code) ? err.code : 'PAIRING_CODE_FAILED';
-    console.warn('[phone-pairing-api]', JSON.stringify({ outcome: safeCode, status: known ? statuses[err.code] : 502 }));
-    return res.status(known ? statuses[err.code] : 502).json({
-      success: false, code: known ? err.code : 'PAIRING_CODE_FAILED',
-      error: 'WhatsApp pairing code unavailable',
-    });
+    return pairingApiError(res, err);
+  }
+});
+
+router.get('/:accountKey/pairing-code', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const accountKey = parseAccountKey(req, res);
+  if (!accountKey) return;
+  try {
+    const snapshot = await getWhatsAppAccountManager().getPairingCodeStatus(accountKey);
+    return res.json({ success: true, ...snapshot });
+  } catch (err) {
+    return pairingApiError(res, err);
   }
 });
 
