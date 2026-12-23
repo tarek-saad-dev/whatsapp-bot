@@ -116,11 +116,55 @@ const snapshot = {
 
 let sock = null;
 let stopping = false;
-const requestPairingCode = pairingCodeSupport.createPairingCodeRequester({
-  getSocket: () => sock,
-  isPairing: () => !stopping && snapshot.state === 'QR_REQUIRED' && Boolean(snapshot.qr),
+let credsRegistered = null;
+let pairingPrepareChain = Promise.resolve();
+let socketChain = Promise.resolve();
+const pairingSession = pairingCodeSupport.createPairingSession({
   onDiagnostic: (event) => console.info('[phone-pairing-v7]', JSON.stringify(event)),
 });
+
+// Serialize socket creation so pairing preparation, reconnects and the
+// initial start can never race two sockets for one account.
+function queueStartSocket() {
+  const run = socketChain.then(() => startSocket());
+  socketChain = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Start (or reuse) a phone-number pairing generation. Returns the
+ * generation snapshot immediately; a fresh socket generation is prepared
+ * in the background and the code is requested automatically at its first
+ * QR event (see services/drvowa/pairingCode.js).
+ */
+function beginPairing(phoneNumber) {
+  if (!pairingCodeSupport.isValidPairingPhone(phoneNumber)) {
+    throw pairingCodeSupport.pairingError('INVALID_PAIRING_PHONE', 400);
+  }
+  if (snapshot.ready) return pairingSession.noteConnected(phoneNumber);
+  const result = pairingSession.begin(phoneNumber);
+  if (result.action !== 'new') return result.snapshot;
+  if (snapshot.state === 'LOGGED_OUT') return pairingSession.markFailed('LOGGED_OUT');
+  if (credsRegistered === true) return pairingSession.markFailed('ALREADY_REGISTERED');
+  const generation = result.generation;
+  pairingPrepareChain = pairingPrepareChain.then(async () => {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    await socketChain;
+    if (stopping || pairingSession.generationId() !== generation || !pairingSession.isActive()) return;
+    const old = sock;
+    sock = null;
+    try { old?.end?.(undefined); } catch { /* ignore */ }
+    snapshot.qr = null;
+    snapshot.qrAvailable = false;
+    setState('CONNECTING');
+    await queueStartSocket();
+  }).catch(() => {
+    if (pairingSession.generationId() === generation) {
+      pairingSession.markFailed('PAIRING_START_FAILED');
+    }
+  });
+  return result.snapshot;
+}
 let saveCreds = null;
 let deliverer = null;
 /** @type {Promise<void>|null} */
@@ -630,6 +674,7 @@ async function startSocket() {
   fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
   const { state, saveCreds: save } = await useMultiFileAuthState(AUTH_DIR);
   saveCreds = save;
+  credsRegistered = state.creds.registered === true;
 
   if(stopping)return;
   let version;
@@ -642,6 +687,12 @@ async function startSocket() {
 
   await historyPrivacy.get({ force: true });
   if(stopping)return;
+  // Phone-pairing generations use the library default browser (no
+  // override, reference parity) and no history sync; registered sessions
+  // keep their existing browser description. See pairingCode.js.
+  const pairingGeneration = pairingSession.isActive();
+  const browser = pairingCodeSupport.selectV7Browser(Browsers, state.creds.registered, { pairingGeneration });
+  const previousSocket = sock;
   sock = makeWASocket({
     version,
     auth: {
@@ -649,13 +700,16 @@ async function startSocket() {
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     logger,
-    browser: pairingCodeSupport.selectV7Browser(Browsers, state.creds.registered),
-    syncFullHistory: historyPrivacy.current() === 'allow',
-    shouldSyncHistoryMessage: () => historyPrivacy.current() === 'allow',
+    ...(browser ? { browser } : {}),
+    syncFullHistory: !pairingGeneration && historyPrivacy.current() === 'allow',
+    shouldSyncHistoryMessage: () => !pairingGeneration && historyPrivacy.current() === 'allow',
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
     getMessage: (key) => pendingRetry.getMessage(key),
   });
+  if (previousSocket && previousSocket !== sock) {
+    try { previousSocket.end(undefined); } catch { /* ignore */ }
+  }
 
   const currentSocket = sock;
   let closed = false;
@@ -664,6 +718,12 @@ async function startSocket() {
     if (sock !== currentSocket || stopping || closed) return;
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
+      // Pairing generation: request the code at the first QR, once per
+      // generation, for unregistered creds only.
+      void pairingSession.onQr({
+        socket: currentSocket,
+        registered: currentSocket.authState?.creds?.registered === true || credsRegistered === true,
+      });
       try {
         await writeQr(qr);
       } catch (err) {
@@ -674,6 +734,8 @@ async function startSocket() {
     if (sock !== currentSocket || stopping || closed) return;
     if (connection === 'open') {
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      credsRegistered = true;
+      pairingSession.onOpen();
       reconnectPolicy.opened();
       snapshot.lastErrorCode = null;
       snapshot.lastDisconnectCode = null;
@@ -688,14 +750,29 @@ async function startSocket() {
         ? lastDisconnect.error.output?.statusCode
         : lastDisconnect?.error?.output?.statusCode;
       closed = true;
-      const decision = reconnectPolicy.closed(statusCode);
-      console.warn('[v7-worker] connection_closed',JSON.stringify({code:statusCode||null,action:decision.action}));
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       snapshot.ready = false;
       snapshot.qrAvailable = false;
       snapshot.qr = null;
       snapshot.lastDisconnectAt = new Date().toISOString();
       snapshot.lastDisconnectCode = statusCode || null;
+      // 515 during pairing setup: reconnect immediately inside the same
+      // generation, keeping the code/state; not a reconnect-policy failure.
+      const pairingRestart = pairingSession.onClose(statusCode).reconnect;
+      if (!loggedOut && pairingRestart) {
+        console.warn('[v7-worker] connection_closed',JSON.stringify({code:statusCode||null,action:'PAIRING_RESTART'}));
+        setState('DISCONNECTED');
+        queueStartSocket().catch(() => {
+          if (stopping) return;
+          pairingSession.markFailed('PAIRING_START_FAILED');
+          snapshot.lastErrorCode = 'RECONNECT_FAILED';
+          setState('ERROR');
+          console.error('[v7-worker] reconnect_failed');
+        });
+        return;
+      }
+      const decision = reconnectPolicy.closed(statusCode);
+      console.warn('[v7-worker] connection_closed',JSON.stringify({code:statusCode||null,action:decision.action}));
       if (loggedOut) {
         setState('LOGGED_OUT');
         return;
@@ -711,7 +788,7 @@ async function startSocket() {
           reconnectTimer = null;
           if (stopping || sock !== currentSocket || snapshot.state !== 'DISCONNECTED') return;
           setState('CONNECTING');
-          startSocket().catch(() => {
+          queueStartSocket().catch(() => {
             if (stopping) return;
             reconnectPolicy.startFailed();
             snapshot.lastErrorCode = 'RECONNECT_FAILED';
@@ -854,6 +931,7 @@ async function handleSend({ phone, message, idempotencyKey }) {
 
 async function shutdown() {
   stopping = true;
+  pairingSession.reset();
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   reconnectPolicy.stopped();
   if (incidentTimer) { clearInterval(incidentTimer); incidentTimer = null; }
@@ -889,9 +967,13 @@ process.on('message', async (msg) => {
       process.send?.({type:'reply',requestId,ok:true,records:deliveryEvidence.lookup(ids)});
       return;
     }
-    if (type === 'requestPairingCode') {
-      const pairingCode = await requestPairingCode(msg.phoneNumber);
-      process.send?.({ type: 'reply', requestId, ok: true, pairingCode });
+    if (type === 'beginPairing') {
+      const pairing = beginPairing(msg.phoneNumber);
+      process.send?.({ type: 'reply', requestId, ok: true, pairing });
+      return;
+    }
+    if (type === 'getPairingStatus') {
+      process.send?.({ type: 'reply', requestId, ok: true, pairing: pairingSession.snapshot({ deliver: true }) });
       return;
     }
     if (type === 'getQr') {
@@ -971,7 +1053,7 @@ async function main() {
     } catch { console.warn('[v7-reliability-incident] sample_failed'); }
   }, 15_000);
   incidentTimer.unref();
-  await startSocket();
+  await queueStartSocket();
 
   // Signal listeners are installed before asynchronous startup below.
 }

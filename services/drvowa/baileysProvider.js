@@ -225,6 +225,13 @@ function createBaileysProvider({
       : CONNECTION_STATES.CONNECTING;
   }
 
+  function ensureAuxStarted() {
+    labelDelivery.start();
+    outboundObservationWorker.start();
+    if (!receiptTimer) receiptTimer = setInterval(() => void reportInboundReceipts(), 30_000);
+    void reportInboundReceipts();
+  }
+
   async function start() {
     if (transport.getStatus().loggedOut) {
       explicitState = CONNECTION_STATES.LOGGED_OUT;
@@ -235,9 +242,7 @@ function createBaileysProvider({
       explicitState = CONNECTION_STATES.CONNECTING;
       labelDelivery.start();
       await transport.start();
-      outboundObservationWorker.start();
-      if (!receiptTimer) receiptTimer = setInterval(() => void reportInboundReceipts(), 30_000);
-      void reportInboundReceipts();
+      ensureAuxStarted();
       explicitState = deriveState();
       return getStatus();
     } catch (err) {
@@ -246,6 +251,28 @@ function createBaileysProvider({
       lastErrorCode = 'START_FAILED';
       throw err;
     }
+  }
+
+  /**
+   * Start/reuse a phone-number pairing generation. Returns the generation
+   * snapshot immediately (starting/code_ready/awaiting_code/connected/
+   * expired/failed); the code is requested automatically by the transport
+   * at the first QR of the fresh socket generation.
+   */
+  function startPairing(phoneNumber) {
+    if (explicitState === CONNECTION_STATES.STOPPED
+      || explicitState === CONNECTION_STATES.STOPPING
+      || explicitState === CONNECTION_STATES.ERROR) {
+      explicitState = CONNECTION_STATES.CONNECTING;
+    }
+    ensureAuxStarted();
+    const snapshot = transport.beginPairing(phoneNumber);
+    explicitState = deriveState();
+    return snapshot;
+  }
+
+  function getPairingStatus() {
+    return transport.getPairingStatus();
   }
 
   async function logout() {
@@ -439,7 +466,8 @@ function createBaileysProvider({
     send,
     getStatus,
     getQr,
-    requestPairingCode: (phoneNumber) => transport.requestPairingCode(phoneNumber),
+    startPairing,
+    getPairingStatus,
     getInboundEvents,
     _transport: transport,
     _spool: spool,

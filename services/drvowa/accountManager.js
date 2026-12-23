@@ -8,6 +8,7 @@ const { createBaileysProvider } = require('./baileysProvider');
 const { createV7WorkerProvider } = require('./v7/v7WorkerProvider');
 const { CONNECTION_STATES } = require('./connectionStates');
 const { clearLoggedOutAuth } = require('./baileysAuthReset');
+const { isValidPairingPhone } = require('./pairingCode');
 const {
   purgeAccountAuthDir,
   listAuthDirAccountKeys,
@@ -361,18 +362,57 @@ function createWhatsAppAccountManager({
     });
   }
 
-  async function requestPairingCode(accountKey, phoneNumber) {
+  function normalizePairingSnapshot(snapshot) {
+    const state = snapshot && typeof snapshot.state === 'string' ? snapshot.state : 'failed';
+    const result = { state };
+    if ((state === 'code_ready' || state === 'awaiting_code')
+      && typeof snapshot.pairingCode === 'string') {
+      result.pairingCode = snapshot.pairingCode;
+      if (typeof snapshot.expiresAt === 'string') result.expiresAt = snapshot.expiresAt;
+    }
+    if (state === 'failed' && typeof snapshot.errorCode === 'string') {
+      result.errorCode = snapshot.errorCode;
+    }
+    return result;
+  }
+
+  /**
+   * Start a phone-number pairing generation for the account (or return
+   * the in-flight generation for the same number). Returns immediately
+   * with { state, pairingCode?, expiresAt?, errorCode? }; the code is
+   * requested automatically at the first QR of the fresh socket
+   * generation. Poll getPairingCodeStatus() for code_ready/connected.
+   */
+  async function startPairingCode(accountKey, phoneNumber) {
+    assertEnabled();
+    const key = requireValidKey(accountKey);
+    if (!isValidPairingPhone(phoneNumber)) {
+      throw Object.assign(new Error('Invalid pairing phone'), { code: 'INVALID_PAIRING_PHONE', status: 400 });
+    }
+    if (unlinks.has(key) || stops.has(key) || purges.has(key) || recovering.has(key)) throw unlinkBusy();
+    if (starts.has(key)) {
+      try { await starts.get(key); } catch { /* pairing proceeds on current state */ }
+    }
+    if (purges.has(key)) throw unlinkBusy();
+    const engine = resolveEngine(key);
+    const entry = getOrCreate(key, engine);
+    if (typeof entry.provider.startPairing !== 'function') {
+      throw Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY', status: 409 });
+    }
+    // Pairing expresses intent to run; survive reboots once connected.
+    persistDesired(key, DESIRED_RUNNING, engine);
+    const snapshot = await entry.provider.startPairing(phoneNumber);
+    return normalizePairingSnapshot(snapshot);
+  }
+
+  async function getPairingCodeStatus(accountKey) {
     assertEnabled();
     const key = requireValidKey(accountKey);
     const entry = accounts.get(key);
-    const unavailable = () => Object.assign(new Error('Pairing not ready'), { code: 'PAIRING_NOT_READY', status: 409 });
-    const available = () => entry && accounts.get(key) === entry
-      && !starts.has(key) && !stops.has(key) && !unlinks.has(key) && !purges.has(key) && !recovering.has(key)
-      && entry.provider.getStatus().state === CONNECTION_STATES.QR_REQUIRED;
-    if (!available() || typeof entry.provider.requestPairingCode !== 'function') throw unavailable();
-    const code = await entry.provider.requestPairingCode(phoneNumber);
-    if (!available()) throw unavailable();
-    return code;
+    if (!entry || purges.has(key) || typeof entry.provider.getPairingStatus !== 'function') {
+      return { state: 'idle' };
+    }
+    return normalizePairingSnapshot(await entry.provider.getPairingStatus());
   }
 
   function qr(accountKey) {
@@ -656,7 +696,8 @@ function createWhatsAppAccountManager({
     listSessions,
     status,
     qr,
-    requestPairingCode,
+    startPairingCode,
+    getPairingCodeStatus,
     getDeliveryEvidence,
     send,
     listAccountKeys,
