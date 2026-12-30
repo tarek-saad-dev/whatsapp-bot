@@ -52,3 +52,18 @@ test('reconnect resets evidence; bounded and expired entries do not prove delive
 });
 
 test('per-message evidence is bounded, exact, and expires',()=>{let now=0;const e=createDeliveryEvidence({now:()=>now,ttlMs:100,maxEntries:2});e.setConnected(true);e.recordSent(out,out.remoteJid);assert.deepEqual(e.lookup(['m1','missing']),[{id:'m1',status:'UNCONFIRMED'},{id:'missing',status:'UNKNOWN'}]);e.recordUpdate(out,3);assert.equal(e.lookup(['m1'])[0].status,'DELIVERED');now=100;assert.equal(e.lookup(['m1'])[0].status,'UNKNOWN');});
+
+test('duplicate registration never widens recipient binding and conflicting identity fails closed',()=>{
+ const evidence=createDeliveryEvidence();evidence.setConnected(true);
+ assert.equal(evidence.recordSent(out,out.remoteJid),true);
+ assert.equal(evidence.recordSent(out,out.remoteJid),false);
+ assert.equal(evidence.recordUpdate(out,3),true);
+ const second={...out,id:'collision'};
+ assert.equal(evidence.recordSent(second,out.remoteJid),true);
+ const wrong={...second,remoteJid:'999@s.whatsapp.net',remoteJidAlt:'987@lid'};
+ assert.equal(evidence.recordSent(wrong,wrong.remoteJid),false);
+ assert.equal(evidence.recordUpdate(wrong,3),false);
+ assert.equal(evidence.recordUpdate(second,3),false);
+ assert.equal(evidence.recordSent(second,out.remoteJid),false);
+ assert.equal(evidence.recordUpdate(second,4),false);
+});
