@@ -5,6 +5,7 @@ const fs = require('fs');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const { createPairingSession, isValidPairingPhone, pairingError } = require('../../drvowa/pairingCode');
+const {observeReceiverOwnership}=require('../../drvowa/receiverOwnershipProof');
 const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
     DisconnectReason,
@@ -1348,6 +1349,12 @@ function createBaileysTransport({
         }
     }
 
+    function receiverOwnershipProof(expectedE164,nonce) {
+        const current=sock,generation=connectGeneration,connectedAt=lastConnectedAt;
+        return observeReceiverOwnership({socket:current,expectedE164,nonce,isCurrent:()=>Boolean(current&&sock===current&&ready&&
+            connectedAt&&lastConnectedAt===connectedAt&&connectGeneration===generation&&!stopping&&!loggedOut&&!reconnectTimer&&!reconnectOpening)});
+    }
+
     function isReady() {
         return ready;
     }
@@ -1358,6 +1365,7 @@ function createBaileysTransport({
         logout,
         send,
         isReady,
+        receiverOwnershipProof,
         getStatus,
         getQr,
         beginPairing,

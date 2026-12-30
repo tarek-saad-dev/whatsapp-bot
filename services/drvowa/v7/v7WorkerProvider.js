@@ -1,4 +1,5 @@
 'use strict';
+const {noReceiverProof,sanitizeReceiverProof,validExpectedE164,validProofNonce}=require('../receiverOwnershipProof');
 
 const fs = require('fs');
 const path = require('path');
@@ -425,6 +426,17 @@ function createV7WorkerProvider({
     };
   }
 
+  async function receiverOwnershipProof(expectedE164,nonce) {
+    const current=child,connectedAt=lastStatus.lastConnectedAt;
+    const currentReady=()=>Boolean(current&&child===current&&current.connected&&!intentionalStop&&lastStatus.ready&&
+      connectedAt&&lastStatus.lastConnectedAt===connectedAt&&Date.now()-lastHeartbeat<60_000);
+    if(!validExpectedE164(expectedE164)||!validProofNonce(nonce)||!currentReady())return noReceiverProof(nonce);
+    try {
+      const result=await sendIpc({type:'receiverOwnershipProof',accountKey,expectedE164,nonce},3000);
+      return currentReady()?sanitizeReceiverProof(result?.proof,nonce):noReceiverProof(nonce);
+    } catch (_) { return noReceiverProof(nonce); }
+  }
+
   function getQr() {
     return child?.connected && lastStatus.state === CONNECTION_STATES.QR_REQUIRED && lastStatus.qrAvailable ? lastQr : null;
   }
@@ -534,6 +546,7 @@ function createV7WorkerProvider({
     stop,
     logout,
     getStatus,
+    receiverOwnershipProof,
     getQr,
     refreshQr,
     startPairing,

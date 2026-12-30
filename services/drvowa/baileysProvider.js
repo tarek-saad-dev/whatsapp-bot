@@ -1,4 +1,5 @@
 'use strict';
+const {noReceiverProof,sanitizeReceiverProof}=require('./receiverOwnershipProof');
 
 const path = require('path');
 const fs = require('fs');
@@ -448,6 +449,11 @@ function createBaileysProvider({
     };
   }
 
+  function receiverOwnershipProof(expectedE164,nonce) {
+    if(deriveState()!==CONNECTION_STATES.READY||typeof transport.receiverOwnershipProof!=='function')return noReceiverProof(nonce);
+    return sanitizeReceiverProof(transport.receiverOwnershipProof(expectedE164,nonce),nonce);
+  }
+
   function getQr() {
     if (typeof transport.getQr !== 'function') return null;
     return transport.getQr();
@@ -465,6 +471,7 @@ function createBaileysProvider({
     logout,
     send,
     getStatus,
+    receiverOwnershipProof,
     getQr,
     startPairing,
     getPairingStatus,

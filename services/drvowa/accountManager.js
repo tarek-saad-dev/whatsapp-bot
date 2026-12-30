@@ -1,4 +1,5 @@
 'use strict';
+const {readReceiverProofPin,validProofNonce,noReceiverProof,sanitizeReceiverProof}=require('./receiverOwnershipProof');
 
 const path = require('path');
 const fs = require('fs');
@@ -362,6 +363,26 @@ function createWhatsAppAccountManager({
     });
   }
 
+  /** Existing exact pinned account, never start/pair/recover or inspect auth files. */
+  async function receiverOwnershipProof(pin,nonce){
+    assertEnabled();
+    const configured=readReceiverProofPin();
+    if(!configured||!pin||configured.accountKey!==pin.accountKey||configured.expectedE164!==pin.expectedE164||!validProofNonce(nonce))return noReceiverProof(nonce);
+    const key=configured.accountKey,entry=accounts.get(key);
+    const current=()=>{
+      if(!entry||accounts.get(key)!==entry||starts.has(key)||recovering.has(key)||unlinks.has(key)||stops.has(key)||purges.has(key))return false;
+      const pinNow=readReceiverProofPin();
+      if(!pinNow||pinNow.accountKey!==configured.accountKey||pinNow.expectedE164!==configured.expectedE164)return false;
+      const status=entry.provider.getStatus();
+      return status?.state===CONNECTION_STATES.READY&&status?.ready===true&&status.accountKey===key;
+    };
+    try{
+      if(!current()||typeof entry.provider.receiverOwnershipProof!=='function')return noReceiverProof(nonce);
+      const result=await entry.provider.receiverOwnershipProof(configured.expectedE164,nonce);
+      return current()?sanitizeReceiverProof(result,nonce):noReceiverProof(nonce);
+    }catch(_){return noReceiverProof(nonce);}
+  }
+
   function normalizePairingSnapshot(snapshot) {
     const state = snapshot && typeof snapshot.state === 'string' ? snapshot.state : 'failed';
     const result = { state };
@@ -695,6 +716,7 @@ function createWhatsAppAccountManager({
     purge,
     listSessions,
     status,
+    receiverOwnershipProof,
     qr,
     startPairingCode,
     getPairingCodeStatus,
