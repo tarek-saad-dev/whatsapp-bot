@@ -6,6 +6,7 @@ const {
   verifyRuntimeBearer,
 } = require('../services/drvowa/s2sAuth');
 const { validateAccountKey } = require('../services/drvowa/accountKey');
+const {readReceiverProofPin,validProofNonce,sanitizeReceiverProof}=require('../services/drvowa/receiverOwnershipProof');
 const { getWhatsAppAccountManager } = require('../services/drvowa');
 
 const router = express.Router();
@@ -40,6 +41,20 @@ function parseAccountKey(req, res) {
 
 router.use(requireS2S);
 router.use(requireMultiAccount);
+
+// Fixed receiver proof after existing S2S auth. No account/phone path or body.
+router.get('/receiver-ownership-proof', async (req,res)=>{
+  res.set('Cache-Control','private, no-store, max-age=0');
+  const keys=Object.keys(req.query||{}),nonce=req.query?.nonce;
+  if(keys.length!==1||keys[0]!=='nonce'||!validProofNonce(nonce))
+    return res.status(400).json({success:false,code:'INVALID_RECEIVER_PROOF_REQUEST'});
+  const pin=readReceiverProofPin();
+  if(!pin)return res.status(503).json({success:false,code:'RECEIVER_PROOF_UNAVAILABLE'});
+  try{
+    const proof=await getWhatsAppAccountManager().receiverOwnershipProof(pin,nonce);
+    return res.json({success:true,...sanitizeReceiverProof(proof,nonce)});
+  }catch(_){return res.status(503).json({success:false,code:'RECEIVER_PROOF_UNAVAILABLE'});}
+});
 
 // Safe session inventory (masked keys, no paths/phones) for orphan review.
 router.get('/', (req, res) => {

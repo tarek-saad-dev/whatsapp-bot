@@ -14,6 +14,7 @@ import { normalizeLabelEdit, normalizeLabelAssociation } from './labelSync.js';
 import { createDurableMirrorSpool } from './durableMirrorSpool.js';
 import { createHistoryPrivacyPolicy, allowsMirrorEvent, allowsMediaEvent } from './historyPrivacy.js';
 import pairingCodeSupport from '../../../services/drvowa/pairingCode.js';
+import receiverProof from '../../../services/drvowa/receiverOwnershipProof.js';
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
@@ -960,6 +961,13 @@ process.on('message', async (msg) => {
   try {
     if (type === 'getStatus') {
       process.send?.({ type: 'reply', requestId, ok: true, status: getStatus() });
+      return;
+    }
+    if (type === 'receiverOwnershipProof') {
+      const current=sock,connectedAt=snapshot.lastConnectedAt;
+      const proof=msg.accountKey===ACCOUNT_KEY?receiverProof.observeReceiverOwnership({socket:current,expectedE164:msg.expectedE164,nonce:msg.nonce,
+        isCurrent:()=>Boolean(current&&sock===current&&snapshot.ready&&connectedAt&&snapshot.lastConnectedAt===connectedAt&&!stopping&&!reconnectTimer)}):receiverProof.noReceiverProof(msg.nonce);
+      process.send?.({type:'reply',requestId,ok:true,proof});
       return;
     }
     if (type === 'getDeliveryEvidence') {
