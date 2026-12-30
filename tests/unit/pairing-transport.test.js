@@ -178,3 +178,19 @@ describe('V6 transport phone pairing generations', () => {
     await transport.stop();
   });
 });
+
+
+describe('V6 receiver proof on synthetic live socket only',()=>{
+ it('observes current open PN identity and never reads stored creds or sends',async()=>{
+  const {transport,sockets}=makeTransport({registered:true});const nonce='N'.repeat(43);
+  await transport.start(); const socket=sockets[0];socket.user={id:'12025550123:1@s.whatsapp.net'};socket.ws={isOpen:true,readyState:1};
+  expect(transport.receiverOwnershipProof('+12025550123',nonce).matched).toBe(false);
+  socket.ev.emit('connection.update',{connection:'open'});
+  expect(transport.receiverOwnershipProof('+12025550123',nonce)).toEqual({matched:true,observedAtMs:expect.any(Number),nonce});
+  socket.user.id='12025550123@lid';expect(transport.receiverOwnershipProof('+12025550123',nonce).matched).toBe(false);
+  delete socket.user;socket.authState.creds.me={id:'12025550123@s.whatsapp.net'};
+  expect(transport.receiverOwnershipProof('+12025550123',nonce).matched).toBe(false);
+  expect(socket.sendMessage).not.toHaveBeenCalled();expect(socket.requestPairingCode).not.toHaveBeenCalled();
+  await transport.stop();expect(transport.receiverOwnershipProof('+12025550123',nonce).matched).toBe(false);
+ });
+});

@@ -60,3 +60,24 @@ describe('V7 provider pairing generations', () => {
     }
   });
 });
+
+
+describe('V7 receiver proof private current worker IPC',()=>{
+ it('never starts worker for proof and rejects stale or disconnected observation',async()=>{
+   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'v7-receiver-test-'));const child=new EventEmitter();child.connected=true;
+   const nonce='Q'.repeat(43),connectedAt=new Date().toISOString(),seen=[];let stale=false;
+   child.send=vi.fn((msg)=>{seen.push(msg.type);queueMicrotask(()=>{
+    if(msg.type==='getStatus') child.emit('message',{type:'reply',requestId:msg.requestId,ok:true,status:{accountKey:'wa_owned',state:'READY',ready:true,qrAvailable:false,lastConnectedAt:connectedAt}});
+    if(msg.type==='receiverOwnershipProof') {expect(msg.accountKey).toBe('wa_owned');expect(msg.expectedE164).toBe('+12025550123');expect(msg.nonce).toBe(nonce);
+      child.emit('message',{type:'reply',requestId:msg.requestId,ok:true,proof:{matched:true,observedAtMs:Date.now()-(stale?6000:0),nonce,rawSecret:'not returned'}});}
+    if(msg.type==='stop'){child.emit('message',{type:'reply',requestId:msg.requestId,ok:true});child.connected=false;child.emit('exit',0,null);}
+   });});
+   const fork=vi.fn(()=>child);const provider=createV7WorkerProvider({accountKey:'wa_owned',authBaseDir:dir,forkFn:fork,logger:{info(){},warn(){},error(){}}});
+   try{expect(await provider.receiverOwnershipProof('+12025550123',nonce)).toEqual({matched:false,observedAtMs:null,nonce});expect(fork).not.toHaveBeenCalled();
+    await provider.start();expect(await provider.receiverOwnershipProof('+12025550123',nonce)).toEqual({matched:true,observedAtMs:expect.any(Number),nonce});
+    stale=true;expect(await provider.receiverOwnershipProof('+12025550123',nonce)).toEqual({matched:false,observedAtMs:null,nonce});
+    expect(seen.filter(s=>s==='receiverOwnershipProof')).toHaveLength(2);expect(seen).not.toContain('send');
+    child.connected=false;expect(await provider.receiverOwnershipProof('+12025550123',nonce)).toEqual({matched:false,observedAtMs:null,nonce});
+   }finally{await provider.stop().catch(()=>{});fs.rmSync(dir,{recursive:true,force:true});}
+ });
+});
